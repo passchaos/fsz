@@ -43,6 +43,8 @@ pub const FileLock = struct {
     io: Io,
     file: Io.File,
     held: bool,
+    /// Mode most recently acquired with `acquire`/`setMode`.
+    mode: Mode,
 
     /// Acquires a lock on `file_path`. Relative paths are resolved against the
     /// current working directory. A missing file is created.
@@ -71,6 +73,18 @@ pub const FileLock = struct {
     ) !FileLock {
         if (comptime !backend.supported) return error.Unsupported;
         return acquireImpl(io, file_path, mode, false, timeout_ns);
+    }
+
+    /// Changes the held lock between shared and exclusive without closing the
+    /// descriptor. Returns `error.WouldBlock` when upgrading while another
+    /// shared lock is held. A failed upgrade leaves the previous mode held on
+    /// the Linux backend; the flock and Windows backends reacquire the
+    /// previous mode best-effort.
+    pub fn setMode(self: *FileLock, mode: Mode) !void {
+        if (!self.held) return error.NotHeld;
+        if (self.mode == mode) return;
+        try backend.setMode(self.file, self.mode == .exclusive, mode == .exclusive);
+        self.mode = mode;
     }
 
     /// Releases the lock and closes the descriptor. Idempotent.
@@ -123,7 +137,7 @@ fn acquireImpl(
         }
     }
 
-    return .{ .io = io, .file = file, .held = true };
+    return .{ .io = io, .file = file, .held = true, .mode = mode };
 }
 
 fn nowNs(io: Io) i96 {
@@ -284,4 +298,54 @@ test "does not truncate and creates missing file" {
     var created = try FileLock.acquire(io, missing, .exclusive, .@"try");
     created.deinit();
     _ = try tmp.dir.statFile(io, "created.lock", .{});
+}
+
+test "setMode upgrades and downgrades" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const abs = try absolute(&tmp, io, "mode.lock");
+    defer testing.allocator.free(abs);
+
+    var lock = try FileLock.acquire(io, abs, .shared, .@"try");
+    defer lock.deinit();
+
+    try lock.setMode(.exclusive);
+    try testing.expectError(error.WouldBlock, FileLock.acquire(io, abs, .shared, .@"try"));
+    try testing.expectError(error.WouldBlock, FileLock.acquire(io, abs, .exclusive, .@"try"));
+
+    try lock.setMode(.shared);
+    var shared = try FileLock.acquire(io, abs, .shared, .@"try");
+    defer shared.deinit();
+    try testing.expectError(error.WouldBlock, FileLock.acquire(io, abs, .exclusive, .@"try"));
+
+    lock.release();
+    try testing.expectError(error.NotHeld, lock.setMode(.exclusive));
+}
+
+test "setMode upgrade fails while another shared lock exists" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const abs = try absolute(&tmp, io, "mode.lock");
+    defer testing.allocator.free(abs);
+
+    var first = try FileLock.acquire(io, abs, .shared, .@"try");
+    defer first.deinit();
+    var second = try FileLock.acquire(io, abs, .shared, .@"try");
+    defer second.deinit();
+
+    try testing.expectError(error.WouldBlock, first.setMode(.exclusive));
+
+    // The failed upgrade leaves `first` holding a shared lock.
+    var third = try FileLock.acquire(io, abs, .shared, .@"try");
+    defer third.deinit();
+    try testing.expectError(error.WouldBlock, FileLock.acquire(io, abs, .exclusive, .@"try"));
+
+    second.release();
+    third.release();
+    try first.setMode(.exclusive);
+    try testing.expectError(error.WouldBlock, FileLock.acquire(io, abs, .shared, .@"try"));
 }

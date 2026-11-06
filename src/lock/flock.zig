@@ -54,6 +54,37 @@ pub fn blockingLock(file: Io.File, exclusive: bool) !void {
     }
 }
 
+/// Converts the lock with a non-blocking `flock` call. On failure the previous
+/// mode is reacquired best-effort, because some `flock` implementations drop
+/// the old lock before attempting a conversion.
+pub fn setMode(file: Io.File, was_exclusive: bool, want_exclusive: bool) !void {
+    const op: c_int = (if (want_exclusive) posix.LOCK.EX else posix.LOCK.SH) | @as(c_int, posix.LOCK.NB);
+    const restore: c_int = (if (was_exclusive) posix.LOCK.EX else posix.LOCK.SH) | @as(c_int, posix.LOCK.NB);
+
+    while (true) {
+        switch (posix.errno(flock(file.handle, op))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .AGAIN, .ACCES => {
+                _ = flock(file.handle, restore);
+                return error.WouldBlock;
+            },
+            .NOLCK, .NOMEM => {
+                _ = flock(file.handle, restore);
+                return error.SystemResources;
+            },
+            .OPNOTSUPP => {
+                _ = flock(file.handle, restore);
+                return error.Unsupported;
+            },
+            else => {
+                _ = flock(file.handle, restore);
+                return error.Unexpected;
+            },
+        }
+    }
+}
+
 pub fn unlock(file: Io.File) void {
     while (true) {
         switch (posix.errno(flock(file.handle, posix.LOCK.UN))) {

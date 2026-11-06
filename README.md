@@ -14,14 +14,14 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 
 | Module | Scope |
 | --- | --- |
-| `atomic` | Same-directory temp file + rename; `sync_data`, `sync_dir`, `mode`, `preserve_mode`, cross-device `fallback_copy`; absolute-path helper |
+| `atomic` | Same-directory temp file + rename; `sync_data`, `sync_dir`, `mode`, `preserve_mode`, cross-device `fallback_copy`; absolute-path helper; transactional multi-file `writeMany` |
 | `temp` | Unique file/dir names with prefix/suffix; `Guard` removal on deinit |
 | `path` | `normalize`, `join`, `resolve`, `isSubpath`, `isAbsolute`, `extension`, `stem`, `withExtension`, `basename`, `dirname`, `relative`, `sanitizeRelative`; `path.windows` lexical drive/UNC helpers |
 | `glob` | `matches` (`*`, `?`, `**`, `[abc]`, `[a-z]`, `[!a]`) and `matchesWith` (escapes, `{a,b}`, case-insensitive) |
-| `walk` | Sorted recursive collection with depth/follow/include/extension/hidden filters and metadata |
+| `walk` | Deterministic DFS `collect` and bounded streaming `iterate` with depth/follow/include/extension/hidden filters and metadata |
 | `durable` | `syncFile`, `syncDir`, `syncPath` |
 | `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `resize` (grow/shrink), `advise`, `deinit` |
-| `lock` | Whole-file Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout |
+| `lock` | Whole-file Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout, `setMode` upgrade/downgrade |
 | `watch` | Linux inotify, macOS/BSD kqueue, Windows `ReadDirectoryChangesW`, and portable polling; bounded/coalescing queue, debounce/kind/suffix filters, overflow marker, `rescan` |
 | `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux xattrs; recursive remove |
 
@@ -93,6 +93,85 @@ remain the atomic fast path. The temporary file is always created in the
 target directory, so writing to a target on another mount (for example
 `/dev/shm` from `/tmp`) still uses a same-directory rename; the integration
 suite verifies this when the two paths are on different devices.
+
+### Batch writes
+
+`atomic.writeMany(allocator, dir, io, specs, options)` applies several file
+replacements as one best-effort transaction:
+
+```zig
+const specs = [_]fsz.atomic.FileSpec{
+    .{ .path = "config/app.json", .bytes = json },
+    .{ .path = "config/version", .bytes = "3\n", .mode = .fromMode(0o644) },
+};
+const stats = try fsz.atomic.writeMany(alloc, dir, io, &specs, .{
+    .sync_data = true,
+    .sync_dir = true,
+    .backup_existing = true,
+    .preserve_mode = true,
+});
+// stats.files, stats.backups, stats.bytes
+```
+
+Phase 1 validates every path and target, then writes and fsyncs a temporary
+file in each target directory. Phase 2 moves existing targets to unique
+`.fsz-bak-*` names (when `backup_existing`) and renames every temporary file
+into place. If phase 1 fails, no target is touched and all temporary files
+are deleted. If phase 2 fails, already committed targets are restored from
+backups, newly created targets are removed, temporary files are deleted, and
+the original error is returned. On success, backups are deleted and
+`BatchStats` is returned.
+
+Caveats:
+
+- This is process-level rollback, not crash-atomic across files. A power loss
+  or process kill between renames can leave a partially applied batch.
+- With `backup_existing = false`, rollback can only remove targets that did
+  not exist before the batch; replaced originals cannot be restored.
+- Backup deletion after a successful commit is best-effort. A failed delete
+  leaves a `.fsz-bak-*` file behind but does not fail the batch.
+- Concurrent readers can observe some targets updated before others; the
+  batch does not take locks.
+- Paths are relative to `dir`, must name non-directory targets (a directory
+  target returns `error.IsDir`), and duplicate paths return
+  `error.DuplicatePath`. Every parent directory must already exist.
+- There is no cross-device copy fallback: every temporary file is created in
+  its target directory.
+- `sync_dir = true` uses `durable.syncDir`, which returns `error.Unsupported`
+  on Windows.
+
+### Streaming walks
+
+`walk.iterate(allocator, dir, io, options)` returns an iterator that yields
+entries depth-first. Each directory's names are sorted bytewise before it is
+traversed, so the order is deterministic and identical to `walk.collect`
+(which is now a materializing wrapper around the iterator).
+
+```zig
+var it = try fsz.walk.iterate(alloc, dir, io, .{
+    .extension = ".zig",
+    .skip_hidden = true,
+});
+defer it.deinit();
+
+while (try it.next()) |entry| {
+    var owned = entry;
+    defer owned.deinit(alloc);
+    std.debug.print("{s}\n", .{owned.path});
+}
+```
+
+- `Entry.path` is owned by the caller; free it with `Entry.deinit(alloc)` or
+  `walk.free` for a collected slice.
+- Filters (`max_depth`, `follow_symlinks`, `include_dirs`, `include_files`,
+  `extension`, `skip_hidden`) are identical to `collect`.
+- `follow_symlinks` reports target kinds and cuts canonical-path cycles on
+  the current ancestry stack.
+- Memory is bounded by the not-yet-consumed names along the current DFS path
+  plus the directory stack, not by the whole tree. `collect` still
+  materializes all entries.
+- `deinit` must be called even when iteration stops early; it closes open
+  directory handles and frees pending names.
 
 ### Watching
 
@@ -177,6 +256,10 @@ var timed = try fsz.lock.FileLock.acquireTimeout(
     250 * std.time.ns_per_ms,
 );
 defer timed.deinit();
+
+// Change the held mode without closing the descriptor.
+try lock.setMode(.shared);    // downgrade
+try lock.setMode(.exclusive); // upgrade; error.WouldBlock if another shared lock is held
 ```
 
 Linux uses open-file-description `F_OFD_SETLK`/`F_OFD_SETLKW` on a whole file.
@@ -189,6 +272,13 @@ attempt. The `.timeout` value of `Wait` is only valid with `acquireTimeout`;
 `acquire` returns `error.TimeoutNotSpecified` for it. `release` is idempotent
 on every backend. Platforms without an implementation return
 `error.Unsupported`.
+
+`setMode(mode)` changes a held lock in place. Linux `F_OFD_SETLK` replaces the
+lock atomically and keeps the old shared lock when an upgrade conflicts.
+macOS/BSD `flock` and Windows `LockFileEx` have no in-place conversion, so the
+backend re-locks and reacquires the previous mode best-effort if the new mode
+is unavailable. A failed upgrade returns `error.WouldBlock`; calling
+`setMode` on a released lock returns `error.NotHeld`.
 
 The Linux backend is runtime-tested here. The macOS/BSD `flock` and Windows
 `LockFileEx` backends are compile-verified only; they are not claimed to be
@@ -301,8 +391,14 @@ failing the copy; `CopyStats.xattrs` counts attributes written.
 - `atomic.fallback_copy` is a last-resort path; because the temporary file is
   already in the target directory, a genuine `error.CrossDevice` should not
   normally occur. It exists for callers/tests that observe that error.
-- `walk.collect` sorts in memory; very large trees require proportional
-  memory.
+- `walk.collect` materializes every entry, so very large trees require
+  proportional memory. `walk.iterate` retains only pending names along the
+  current DFS path and the directory stack, but it still reads and sorts one
+  directory's names at a time.
+- `atomic.writeMany` is a best-effort process-level transaction, not a
+  crash-atomic multi-file commit. Backups are deleted best-effort after a
+  successful commit, and `backup_existing = false` gives up restoration of
+  replaced originals.
 - No `io_uring` specialization; all I/O goes through `std.Io`.
 
 ## Validation
@@ -317,7 +413,7 @@ zig build test-path           # any module: test-atomic, test-glob, ...
 zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 ```
 
-Current suite: 98 unit tests + 6 integration tests (104 total) in Debug,
+Current suite: 109 unit tests + 7 integration tests (116 total) in Debug,
 ReleaseSafe, and ReleaseFast. `zig build check-cross` compiles the library,
 unit tests, and integration tests for `aarch64-macos`, `x86_64-windows-gnu`,
 and `x86_64-linux-gnu` without executing them. Runtime tests are Linux-first:

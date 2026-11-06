@@ -24,14 +24,19 @@
 
 ```
 src/
-  atomic.zig      atomic replace
+  atomic.zig      atomic replace + batch facade
+  atomic/batch.zig       transactional multi-file writeMany
+  atomic/batch_types.zig public FileSpec/BatchOptions/BatchStats
+  atomic/batch_ops.zig   prepare/commit/rollback phases
   temp.zig        unique temp files/dirs + Guard
   path.zig        lexical path helpers
   path_test.zig   path tests (imported by path.zig)
   path_windows.zig      platform-independent Windows lexical helpers
   path_windows_test.zig tests for path.windows
   glob.zig        glob matcher
-  walk.zig        deterministic sorted walk
+  walk.zig        deterministic DFS collect + streaming facade
+  walk/types.zig  Entry/Options/join helpers
+  walk/iterator.zig streaming sorted DFS iterator
   durable.zig     fsync barriers
   mmap.zig        memory mappings
   mmap_posix.zig  POSIX mmap/madvise primitives
@@ -77,7 +82,18 @@ steps over one giant file.
   documented best-effort cleanup and race handling.
 - `atomic.writeFile` defaults: `sync_data = true`, `sync_dir = false`,
   `preserve_mode = true`, `fallback_copy = false`.
-- `walk.collect` returns a sorted `[]Entry`; free with `walk.free`.
+- `atomic.writeMany` defaults: `sync_data = true`, `sync_dir = false`,
+  `backup_existing = true`, `preserve_mode = true`. Phase 1 writes synced
+  temps; phase 2 renames. On an observed failure it restores backed-up
+  targets, removes new targets and temps, and returns the original error.
+  This is best-effort process-level transactionality, not crash-atomic across
+  files. Backup deletion after success is best-effort. With
+  `backup_existing = false`, replaced originals cannot be restored.
+- `walk.collect` returns a `[]Entry` in deterministic DFS order (per-directory
+  names sorted before descending); free with `walk.free` or each
+  `Entry.deinit`. `walk.iterate` streams the same order with memory bounded by
+  pending names along the current DFS path; always call `Iterator.deinit`,
+  even after stopping early.
 - `watch` coalesces adjacent duplicates and emits a `kind = .overflow` marker
   when the bounded queue drops events or a backend loses tracking. `rescan()`
   synthesizes created/deleted events from a bounded snapshot; it is not a
@@ -91,7 +107,10 @@ steps over one giant file.
   valid with `acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified`.
   Linux uses OFD fcntl locks, macOS/BSD use `flock`, and Windows uses
   `LockFileEx`; the retry/timeout loop is shared in `lock.zig`. `release` is
-  idempotent on every backend.
+  idempotent on every backend. `setMode` upgrades/downgrades in place and
+  returns `error.WouldBlock` when an upgrade conflicts; Linux keeps the old
+  shared lock on failure, while flock/Windows reacquire the old mode
+  best-effort.
 - `copy.copyTree` copies to exactly `dst_path`; it does not append a basename.
   `hardlinks = .link` falls back to a byte copy and reports both counters.
   `sparse` and `preserve_xattrs` are Linux-first, best-effort, and counted in

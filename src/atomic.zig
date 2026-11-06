@@ -8,6 +8,12 @@ const std = @import("std");
 const Io = std.Io;
 const path = @import("path.zig");
 const durable = @import("durable.zig");
+const batch = @import("atomic/batch.zig");
+
+pub const FileSpec = batch.FileSpec;
+pub const BatchOptions = batch.BatchOptions;
+pub const BatchStats = batch.BatchStats;
+pub const writeMany = batch.writeMany;
 
 pub const WriteOptions = struct {
     /// fsync the temporary file before renaming it into place.
@@ -377,4 +383,8 @@ test "invalid paths rejected" {
     const io = testing.io;
     try testing.expectError(error.InvalidPath, writeFile(tmp.dir, io, "", "x", .{}));
     try testing.expectError(error.InvalidPath, writeFile(tmp.dir, io, "dir/", "x", .{}));
+}
+
+test {
+    _ = @import("atomic/batch.zig");
 }

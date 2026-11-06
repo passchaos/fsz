@@ -79,6 +79,20 @@ pub fn blockingLock(file: Io.File, exclusive: bool) !void {
     };
 }
 
+/// Windows has no in-place mode conversion, so unlock and re-lock. If the new
+/// mode is unavailable the previous mode is reacquired best-effort.
+pub fn setMode(file: Io.File, was_exclusive: bool, want_exclusive: bool) !void {
+    if (was_exclusive == want_exclusive) return;
+    unlock(file);
+    const acquired = tryLock(file, want_exclusive) catch |err| {
+        _ = tryLock(file, was_exclusive) catch {};
+        return err;
+    };
+    if (acquired) return;
+    _ = tryLock(file, was_exclusive) catch {};
+    return error.WouldBlock;
+}
+
 pub fn unlock(file: Io.File) void {
     var overlapped: OVERLAPPED = .{};
     _ = UnlockFileEx(file.handle, 0, whole_file_low, whole_file_high, &overlapped);

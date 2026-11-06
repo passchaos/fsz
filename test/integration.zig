@@ -337,3 +337,51 @@ test "atomic cross-mount write uses target-directory temp and fallback_copy" {
         return error.SkipZigTest;
     }
 }
+
+test "streaming walk, batch write, and lock mode" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.createDirPath(io, "batch/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "batch/keep.txt", .data = "old" });
+
+    const specs = [_]fsz.atomic.FileSpec{
+        .{ .path = "batch/keep.txt", .bytes = "new" },
+        .{ .path = "batch/sub/created.txt", .bytes = "created" },
+    };
+    const stats = try fsz.atomic.writeMany(a, tmp.dir, io, &specs, .{ .sync_dir = true });
+    try testing.expectEqual(@as(usize, 2), stats.files);
+    try testing.expectEqual(@as(usize, 1), stats.backups);
+    try testing.expectEqual(@as(u64, 10), stats.bytes);
+
+    const keep = try tmp.dir.readFileAlloc(io, "batch/keep.txt", a, .limited(32));
+    defer a.free(keep);
+    try testing.expectEqualStrings("new", keep);
+
+    var it = try fsz.walk.iterate(a, tmp.dir, io, .{
+        .extension = ".txt",
+        .include_dirs = false,
+    });
+    defer it.deinit();
+    var seen: usize = 0;
+    while (try it.next()) |entry| {
+        var owned = entry;
+        defer owned.deinit(a);
+        seen += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), seen);
+
+    const lock_abs = try absolute(&tmp, io, "batch.lock");
+    defer a.free(lock_abs);
+    var lock = try fsz.lock.FileLock.acquire(io, lock_abs, .shared, .@"try");
+    defer lock.deinit();
+    if (comptime builtin.os.tag == .linux) {
+        try lock.setMode(.exclusive);
+        try testing.expectError(
+            error.WouldBlock,
+            fsz.lock.FileLock.acquire(io, lock_abs, .shared, .@"try"),
+        );
+    }
+}

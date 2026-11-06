@@ -48,6 +48,29 @@ pub fn blockingLock(file: Io.File, exclusive: bool) !void {
     }
 }
 
+/// Replaces the OFD lock with the requested mode. `F_OFD_SETLK` keeps the
+/// existing lock when the new request conflicts, so a failed upgrade leaves
+/// the shared lock intact.
+pub fn setMode(file: Io.File, was_exclusive: bool, want_exclusive: bool) !void {
+    _ = was_exclusive;
+    var flock: linux.Flock = std.mem.zeroes(linux.Flock);
+    flock.type = lockType(want_exclusive);
+    flock.whence = linux.SEEK.SET;
+
+    while (true) {
+        const rc = linux.fcntl(file.handle, linux.F.OFD_SETLK, @intFromPtr(&flock));
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .AGAIN, .ACCES => return error.WouldBlock,
+            .DEADLK => return error.Deadlock,
+            .NOLCK, .NOMEM => return error.SystemResources,
+            .INVAL, .NOSYS, .OPNOTSUPP => return error.Unsupported,
+            else => return error.Unexpected,
+        }
+    }
+}
+
 pub fn unlock(file: Io.File) void {
     var flock: linux.Flock = std.mem.zeroes(linux.Flock);
     flock.type = linux.F.UNLCK;

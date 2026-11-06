@@ -1,0 +1,413 @@
+//! Streaming deterministic directory walk.
+//!
+//! Entries are yielded depth-first. The names of each directory are sorted
+//! before it is traversed, so the order is deterministic and identical to
+//! `walk.collect`. Only the not-yet-consumed names along the current DFS path
+//! are retained; the walk never materializes the whole tree.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const path = @import("../path.zig");
+const types = @import("types.zig");
+
+pub const Iterator = struct {
+    allocator: Allocator,
+    io: Io,
+    options: types.Options,
+    stack: std.ArrayList(Frame),
+    /// Canonical paths of directories on the current ancestry stack. Used
+    /// only when `follow_symlinks` is enabled.
+    visited: std.StringHashMap(void),
+    root_key: ?[]u8,
+
+    const Frame = struct {
+        dir: Io.Dir,
+        /// Owned relative prefix for entries in this directory (empty at the
+        /// root).
+        rel_dir: []u8,
+        /// Owned basenames sorted bytewise; consumed names are freed.
+        names: std.ArrayList([]u8),
+        index: usize,
+        /// Depth of the directory itself; its entries have `depth + 1`.
+        depth: usize,
+        cycle_key: ?[]u8,
+    };
+
+    /// Returns the next entry in depth-first order, or `null` when done.
+    /// The returned `Entry.path` is owned by the caller.
+    pub fn next(self: *Iterator) !?types.Entry {
+        while (self.stack.items.len > 0) {
+            var top = &self.stack.items[self.stack.items.len - 1];
+            if (top.index >= top.names.items.len) {
+                self.popFrame();
+                continue;
+            }
+
+            const name = top.names.items[top.index];
+            top.index += 1;
+            defer self.allocator.free(name);
+
+            if (self.options.skip_hidden and name[0] == '.') continue;
+
+            const child_depth = top.depth + 1;
+            if (self.options.max_depth) |max| {
+                if (child_depth > max) continue;
+            }
+
+            const rel = try types.joinRel(self.allocator, top.rel_dir, name);
+            defer self.allocator.free(rel);
+
+            const followed = self.options.follow_symlinks;
+            const st = top.dir.statFile(self.io, name, .{ .follow_symlinks = followed }) catch |err| blk: {
+                // A dangling symlink is still a visible entry when following
+                // is enabled; fall back to the link metadata.
+                if (err == error.FileNotFound and followed) {
+                    break :blk top.dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch continue;
+                }
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+
+            const is_dir = st.kind == .directory;
+            var include = if (is_dir) self.options.include_dirs else self.options.include_files;
+            if (!is_dir and include) {
+                if (self.options.extension) |ext| {
+                    include = std.mem.eql(u8, path.extension(rel), ext);
+                }
+            }
+
+            var entry: ?types.Entry = null;
+            if (include) {
+                const owned = try self.allocator.dupe(u8, rel);
+                errdefer self.allocator.free(owned);
+                entry = .{
+                    .path = owned,
+                    .kind = st.kind,
+                    .size = st.size,
+                    .mtime = st.mtime.nanoseconds,
+                    .inode = @intCast(st.inode),
+                };
+            }
+
+            if (is_dir) {
+                const descend = if (self.options.max_depth) |max| child_depth < max else true;
+                if (descend) {
+                    const opened = top.dir.openDir(self.io, name, .{
+                        .iterate = true,
+                        .follow_symlinks = followed,
+                    }) catch |err| switch (err) {
+                        error.FileNotFound, error.NotDir => null,
+                        else => return err,
+                    };
+                    if (opened) |child| {
+                        self.pushChild(child, rel, child_depth) catch |err| {
+                            child.close(self.io);
+                            return err;
+                        };
+                    }
+                }
+            }
+
+            if (entry) |e| return e;
+        }
+        return null;
+    }
+
+    /// Releases all pending names, directory handles, and cycle-detection
+    /// state. Entries already returned to the caller are not freed.
+    pub fn deinit(self: *Iterator) void {
+        while (self.stack.items.len > 0) self.popFrame();
+        if (self.root_key) |key| {
+            _ = self.visited.remove(key);
+            self.allocator.free(key);
+            self.root_key = null;
+        }
+        self.visited.deinit();
+        self.stack.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn pushChild(self: *Iterator, child: Io.Dir, rel: []const u8, depth: usize) !void {
+        var cycle_key: ?[]u8 = null;
+        if (self.options.follow_symlinks) {
+            var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            if (child.realPath(self.io, &buf)) |len| {
+                // A canonical path already on the ancestry stack would make
+                // this subtree a cycle. Stop descending but keep the entry.
+                // The caller only closes `child` on error, so close it here.
+                if (self.visited.contains(buf[0..len])) {
+                    child.close(self.io);
+                    return;
+                }
+                const key = try self.allocator.dupe(u8, buf[0..len]);
+                errdefer self.allocator.free(key);
+                try self.visited.put(key, {});
+                cycle_key = key;
+            } else |_| {}
+        }
+        errdefer if (cycle_key) |key| {
+            _ = self.visited.remove(key);
+            self.allocator.free(key);
+        };
+
+        const child_rel = try self.allocator.dupe(u8, rel);
+        errdefer self.allocator.free(child_rel);
+
+        var names = try loadNames(self.allocator, child, self.io);
+        errdefer {
+            for (names.items) |name| self.allocator.free(name);
+            names.deinit(self.allocator);
+        }
+
+        try self.stack.append(self.allocator, .{
+            .dir = child,
+            .rel_dir = child_rel,
+            .names = names,
+            .index = 0,
+            .depth = depth,
+            .cycle_key = cycle_key,
+        });
+    }
+
+    fn popFrame(self: *Iterator) void {
+        var frame = self.stack.pop().?;
+        if (frame.cycle_key) |key| {
+            _ = self.visited.remove(key);
+            self.allocator.free(key);
+        }
+        frame.dir.close(self.io);
+        // Names before `index` were consumed and freed by `next`.
+        for (frame.names.items[frame.index..]) |name| self.allocator.free(name);
+        frame.names.deinit(self.allocator);
+        self.allocator.free(frame.rel_dir);
+    }
+};
+
+/// Opens `dir` and returns a streaming iterator over its contents.
+///
+/// `dir` does not need to have been opened with `iterate`; a fresh handle for
+/// `.` is opened and owned by the iterator. The returned iterator must be
+/// deinitialized even if iteration stops early.
+pub fn iterate(
+    allocator: Allocator,
+    dir: Io.Dir,
+    io: Io,
+    options: types.Options,
+) !Iterator {
+    var root = try dir.openDir(io, ".", .{
+        .iterate = true,
+        .follow_symlinks = options.follow_symlinks,
+    });
+    errdefer root.close(io);
+
+    var self: Iterator = .{
+        .allocator = allocator,
+        .io = io,
+        .options = options,
+        .stack = .empty,
+        .visited = .init(allocator),
+        .root_key = null,
+    };
+    errdefer self.deinit();
+
+    if (options.follow_symlinks) {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        if (root.realPath(io, &buf)) |len| {
+            const key = try allocator.dupe(u8, buf[0..len]);
+            errdefer allocator.free(key);
+            try self.visited.put(key, {});
+            self.root_key = key;
+        } else |_| {}
+    }
+
+    var names = try loadNames(allocator, root, io);
+    errdefer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+    const rel_dir = try allocator.dupe(u8, "");
+    errdefer allocator.free(rel_dir);
+
+    try self.stack.append(allocator, .{
+        .dir = root,
+        .rel_dir = rel_dir,
+        .names = names,
+        .index = 0,
+        .depth = 0,
+        .cycle_key = null,
+    });
+    return self;
+}
+
+fn loadNames(allocator: Allocator, dir: Io.Dir, io: Io) !std.ArrayList([]u8) {
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |name| allocator.free(name);
+        names.deinit(allocator);
+    }
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.name.len == 0) continue;
+        const name = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(name);
+        try names.append(allocator, name);
+    }
+    std.mem.sort([]u8, names.items, {}, lessThanName);
+    return names;
+}
+
+fn lessThanName(_: void, lhs: []u8, rhs: []u8) bool {
+    return std.mem.order(u8, lhs, rhs) == .lt;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn expectPaths(entries: []const types.Entry, expected: []const []const u8) !void {
+    try testing.expectEqual(expected.len, entries.len);
+    for (entries, expected) |entry, want| {
+        try testing.expectEqualStrings(want, entry.path);
+    }
+}
+
+test "iterate order matches collect on a mixed tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.createDirPath(io, "a/b");
+    try tmp.dir.createDirPath(io, "z");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "file before dir" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/one.txt", .data = "one" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/two.zig", .data = "two" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "z/three.txt", .data = "three" });
+
+    const expected = [_][]const u8{
+        "a",
+        "a/b",
+        "a/b/two.zig",
+        "a/one.txt",
+        "a.txt",
+        "z",
+        "z/three.txt",
+    };
+
+    const collected = try @import("../walk.zig").collect(a, tmp.dir, io, .{});
+    defer @import("../walk.zig").free(a, collected);
+    try expectPaths(collected, &expected);
+
+    var it = try iterate(a, tmp.dir, io, .{});
+    defer it.deinit();
+    var streamed: std.ArrayList(types.Entry) = .empty;
+    defer {
+        for (streamed.items) |entry| entry.deinit(a);
+        streamed.deinit(a);
+    }
+    while (try it.next()) |entry| try streamed.append(a, entry);
+    try expectPaths(streamed.items, &expected);
+}
+
+test "iterate filters match collect" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.createDirPath(io, "sub/deep");
+    try tmp.dir.createDirPath(io, ".hidden_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "r" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.bin", .data = "b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/one.txt", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/deep/two.txt", .data = "2" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".hidden_dir/x.txt", .data = "x" });
+
+    const cases = [_]types.Options{
+        .{},
+        .{ .max_depth = 1 },
+        .{ .max_depth = 2, .include_dirs = false },
+        .{ .include_files = false },
+        .{ .extension = ".txt" },
+        .{ .skip_hidden = true },
+        .{ .skip_hidden = true, .extension = ".txt", .max_depth = 2 },
+        .{ .max_depth = 0 },
+    };
+
+    for (cases) |options| {
+        const collected = try @import("../walk.zig").collect(a, tmp.dir, io, options);
+        defer @import("../walk.zig").free(a, collected);
+
+        var it = try iterate(a, tmp.dir, io, options);
+        defer it.deinit();
+
+        var index: usize = 0;
+        while (try it.next()) |entry| {
+            defer entry.deinit(a);
+            try testing.expect(index < collected.len);
+            try testing.expectEqualStrings(collected[index].path, entry.path);
+            try testing.expectEqual(collected[index].kind, entry.kind);
+            try testing.expectEqual(collected[index].size, entry.size);
+            index += 1;
+        }
+        try testing.expectEqual(collected.len, index);
+    }
+}
+
+test "early deinit mid-iteration does not leak" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.createDirPath(io, "a/b/c");
+    try tmp.dir.createDirPath(io, "d/e");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/c/file.txt", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/e/other.txt", .data = "y" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "z" });
+
+    var it = try iterate(a, tmp.dir, io, .{});
+    var seen: usize = 0;
+    while (try it.next()) |entry| {
+        var e = entry;
+        defer e.deinit(a);
+        seen += 1;
+        if (seen == 2) break;
+    }
+    try testing.expect(seen == 2);
+    it.deinit();
+}
+
+test "symlink cycle detection while streaming" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/file.txt", .data = "data" });
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    try tmp.dir.symLink(io, ".", "loop", .{ .is_directory = true });
+
+    var it = try iterate(a, tmp.dir, io, .{ .follow_symlinks = true });
+    defer it.deinit();
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (paths.items) |p| a.free(p);
+        paths.deinit(a);
+    }
+    while (try it.next()) |entry| {
+        try paths.append(a, entry.path);
+    }
+
+    const expected = [_][]const u8{ "link", "link/file.txt", "loop", "real", "real/file.txt" };
+    try testing.expectEqual(expected.len, paths.items.len);
+    for (paths.items, expected) |got, want| {
+        try testing.expectEqualStrings(want, got);
+    }
+}
