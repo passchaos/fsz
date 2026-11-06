@@ -26,17 +26,29 @@ src/
   temp.zig        unique temp files/dirs + Guard
   path.zig        lexical path helpers
   path_test.zig   path tests (imported by path.zig)
+  path_windows.zig      platform-independent Windows lexical helpers
+  path_windows_test.zig tests for path.windows
   glob.zig        glob matcher
   walk.zig        deterministic sorted walk
   durable.zig     fsync barriers
   mmap.zig        memory mappings
+  mmap_posix.zig  POSIX mmap/madvise primitives
+  mmap_unsupported.zig explicit non-POSIX degradation
+  mmap_test.zig   mmap tests (imported by mmap.zig)
   lock.zig        Linux OFD locks
   watch.zig       public watcher facade
   watch/event.zig shared event queue
   watch/filter.zig kind/suffix filters + per-path debouncer
   watch/inotify.zig Linux backend
+  watch/inotify_rescan.zig snapshot-diff rescan for inotify
+  watch/inotify_unsupported.zig explicit non-Linux degradation
   watch/poll.zig  portable polling backend
   copy.zig        recursive copy/remove
+  copy/options.zig public copy options/stats
+  copy/remove.zig recursive remove
+  copy/sparse.zig Linux SEEK_DATA/SEEK_HOLE sparse copy
+  copy/xattr.zig  Linux xattr copy via raw syscalls
+  copy_test.zig   sparse/xattr tests (imported by copy.zig)
   root.zig        public exports
 test/integration.zig package-level tests
 ```
@@ -53,17 +65,24 @@ steps over one giant file.
 - `atomic.writeFile` defaults: `sync_data = true`, `sync_dir = false`,
   `preserve_mode = true`, `fallback_copy = false`.
 - `walk.collect` returns a sorted `[]Entry`; free with `walk.free`.
-- `watch` coalesces adjacent duplicates and emits an overflow marker when the
-  bounded queue drops events. `debounce_ns` is leading-edge per path; `kinds`
-  is a false-by-default bitmask with `.all` as the default; `extensions` is a
-  borrowed suffix slice.
+- `watch` coalesces adjacent duplicates and emits a `kind = .overflow` marker
+  when the bounded queue drops events or a backend loses tracking. `rescan()`
+  synthesizes created/deleted events from a bounded snapshot; it is not a
+  journal. `debounce_ns` is leading-edge per path; `kinds` is a false-by-default
+  bitmask with `.all` as the default; `extensions` is a borrowed suffix slice.
+  Overflow markers bypass both kind and suffix filters.
 - `lock.Wait` uses `@"try"` because `try` is a Zig keyword. `.timeout` is only
   valid with `acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified`.
 - `copy.copyTree` copies to exactly `dst_path`; it does not append a basename.
   `hardlinks = .link` falls back to a byte copy and reports both counters.
+  `sparse` and `preserve_xattrs` are Linux-first, best-effort, and counted in
+  `CopyStats.sparse_bytes`/`xattrs`/`xattr_skipped`.
 - `path.isSubpath` is strict (equal paths are false) and bounded to 256
   components; `glob.matches` keeps its historical unescaped behavior while
-  `glob.matchesWith` adds options.
+  `glob.matchesWith` adds options. `path.windows` is pure lexical and must stay
+  testable on Linux.
+- `mmap.Map.resize` grows by extending the file before remapping and shrinks by
+  remapping before truncating; window maps return `error.InvalidResize`.
 
 ## Validation rules
 
@@ -74,6 +93,7 @@ steps over one giant file.
 3. Then the package gate:
    - `zig build test`
    - `zig build test -Doptimize=ReleaseSafe`
+   - `zig build test -Doptimize=ReleaseFast`
 4. Watcher tests must use generous timeouts and skip cleanly when the
    backend/filesystem is unavailable (`error.SkipZigTest`).
 5. Run watcher and lock tests repeatedly (at least 5x) to catch timing
@@ -84,5 +104,5 @@ steps over one giant file.
 ## Commit
 
 `fsz: filesystem primitives` was the initial commit message. Use a descriptive
-message for follow-up commits. Commit only after both Debug and ReleaseSafe
-gates pass.
+message for follow-up commits. Commit only after the Debug, ReleaseSafe, and
+ReleaseFast gates pass.

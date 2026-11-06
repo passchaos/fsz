@@ -161,7 +161,7 @@ const Context = struct {
                     .kind = kind,
                     .size = st.size,
                     .mtime = st.mtime.nanoseconds,
-                    .inode = st.inode,
+                    .inode = @intCast(st.inode),
                 });
             }
 

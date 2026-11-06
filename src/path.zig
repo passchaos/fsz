@@ -10,6 +10,10 @@ const Allocator = std.mem.Allocator;
 
 pub const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
 
+/// Platform-independent lexical Windows path helpers (drive letters, UNC
+/// shares, both separators). Always available, including on POSIX hosts.
+pub const windows = @import("path_windows.zig");
+
 pub fn isSep(c: u8) bool {
     return c == '/' or (builtin.os.tag == .windows and c == '\\');
 }
@@ -434,4 +438,5 @@ pub fn sanitizeRelative(alloc: Allocator, p: []const u8) SanitizeError![]u8 {
 
 test {
     _ = @import("path_test.zig");
+    _ = @import("path_windows_test.zig");
 }

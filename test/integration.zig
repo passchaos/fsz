@@ -4,6 +4,13 @@ const fsz = @import("fsz");
 const testing = std.testing;
 const Io = std.Io;
 
+fn testPermissions(bits: u32) Io.File.Permissions {
+    if (comptime @hasDecl(Io.File.Permissions, "fromMode")) {
+        return .fromMode(@intCast(bits));
+    }
+    return .default_file;
+}
+
 fn absolute(tmp: *testing.TmpDir, io: Io, name: []const u8) ![]u8 {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
@@ -132,7 +139,7 @@ test "path, glob, atomic, and copy additions" {
     try testing.expect(!fsz.glob.matchesWith("a\\*b", "axxb", .{}));
 
     try fsz.atomic.writeFile(tmp.dir, io, "app.txt", "v1", .{
-        .mode = .fromMode(0o700),
+        .mode = testPermissions(0o700),
         .sync_data = false,
     });
     try fsz.atomic.writeFile(tmp.dir, io, "app.txt", "v2", .{ .sync_data = false });
@@ -245,4 +252,88 @@ test "path and walk stay consistent" {
     try testing.expectEqualStrings("a/c.txt", safe);
 
     try testing.expectError(error.PathEscape, fsz.path.sanitizeRelative(a, "../outside"));
+}
+
+fn linuxDeviceId(path: [:0]const u8) ?u64 {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        const rc = linux.statx(
+            linux.AT.FDCWD,
+            path.ptr,
+            linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true },
+            &stx,
+        );
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return (@as(u64, stx.dev_major) << 32) | stx.dev_minor;
+    } else {
+        return null;
+    }
+}
+
+fn crossMountAtomic() !void {
+    const io = testing.io;
+    const a = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const shm_z = try a.dupeZ(u8, "/dev/shm");
+    defer a.free(shm_z);
+    const shm_dev = linuxDeviceId(shm_z) orelse return error.SkipZigTest;
+
+    var tmp_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_n = try tmp.dir.realPath(io, &tmp_buf);
+    const tmp_z = try a.dupeZ(u8, tmp_buf[0..tmp_n]);
+    defer a.free(tmp_z);
+    const tmp_dev = linuxDeviceId(tmp_z) orelse return error.SkipZigTest;
+    if (tmp_dev == shm_dev) return error.SkipZigTest;
+
+    var random_bytes: [8]u8 = undefined;
+    io.random(&random_bytes);
+    const unique = std.mem.readInt(u64, &random_bytes, .little);
+    const shm_dir_path = try std.fmt.allocPrint(a, "/dev/shm/fsz-cross-{x}", .{unique});
+    defer a.free(shm_dir_path);
+
+    Io.Dir.cwd().createDir(io, shm_dir_path, .default_dir) catch return error.SkipZigTest;
+    defer Io.Dir.cwd().deleteTree(io, shm_dir_path) catch {};
+
+    var target = try Io.Dir.openDirAbsolute(io, shm_dir_path, .{ .iterate = true });
+    defer target.close(io);
+
+    const payload = "cross-mount payload";
+    try fsz.atomic.writeFile(target, io, "cross.txt", payload, .{
+        .fallback_copy = true,
+        .sync_data = true,
+        .sync_dir = true,
+    });
+
+    const got = try target.readFileAlloc(io, "cross.txt", a, .limited(128));
+    defer a.free(got);
+    try testing.expectEqualStrings(payload, got);
+
+    // The temporary file must live in the target directory and the final
+    // rename must be same-directory: only the destination remains.
+    var it = target.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        count += 1;
+        try testing.expectEqualStrings("cross.txt", entry.name);
+    }
+    try testing.expectEqual(@as(usize, 1), count);
+
+    const file_path = try fsz.path.join(a, &.{ shm_dir_path, "cross.txt" });
+    defer a.free(file_path);
+    const file_z = try a.dupeZ(u8, file_path);
+    defer a.free(file_z);
+    try testing.expectEqual(shm_dev, linuxDeviceId(file_z) orelse return error.TestUnexpectedResult);
+}
+
+test "atomic cross-mount write uses target-directory temp and fallback_copy" {
+    if (comptime builtin.os.tag == .linux) {
+        try crossMountAtomic();
+    } else {
+        return error.SkipZigTest;
+    }
 }

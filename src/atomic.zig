@@ -205,6 +205,13 @@ pub fn writeFileAbsolute(
 
 const testing = std.testing;
 
+fn testPermissions(bits: u32) Io.File.Permissions {
+    if (comptime @hasDecl(Io.File.Permissions, "fromMode")) {
+        return .fromMode(@intCast(bits));
+    }
+    return .default_file;
+}
+
 test "write and overwrite" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -254,7 +261,7 @@ test "mode is applied" {
     const io = testing.io;
 
     try writeFile(tmp.dir, io, "secret", "x", .{
-        .mode = .fromMode(0o600),
+        .mode = testPermissions(0o600),
         .sync_data = false,
     });
     const st = try tmp.dir.statFile(io, "secret", .{});
@@ -288,7 +295,7 @@ test "preserve mode when replacing without explicit mode" {
     const io = testing.io;
 
     try writeFile(tmp.dir, io, "keep", "one", .{
-        .mode = .fromMode(0o700),
+        .mode = testPermissions(0o700),
         .sync_data = false,
     });
 
@@ -312,7 +319,7 @@ test "preserve mode when replacing without explicit mode" {
     // An explicit mode always wins.
     try writeFile(tmp.dir, io, "keep", "four", .{
         .sync_data = false,
-        .mode = .fromMode(0o640),
+        .mode = testPermissions(0o640),
     });
     const explicit = try tmp.dir.statFile(io, "keep", .{});
     if (comptime @hasDecl(Io.File.Permissions, "toMode")) {

@@ -1,0 +1,78 @@
+//! POSIX memory-mapping primitives used by `mmap.zig`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+
+const page_size = std.heap.page_size_min;
+
+pub const Advice = enum {
+    normal,
+    random,
+    sequential,
+    will_need,
+    dont_need,
+    dont_fork,
+    do_fork,
+    mergeable,
+    unmergeable,
+    hugepage,
+    no_hugepage,
+    dont_dump,
+    do_dump,
+    wipe_on_fork,
+    keep_on_fork,
+    cold,
+    pageout,
+};
+
+pub fn mapMemory(
+    len: usize,
+    writable: bool,
+    file: Io.File,
+    offset: u64,
+) ![]align(page_size) u8 {
+    return std.posix.mmap(
+        null,
+        len,
+        .{ .READ = true, .WRITE = writable },
+        .{ .TYPE = .SHARED },
+        file.handle,
+        offset,
+    );
+}
+
+pub fn unmap(memory: []align(page_size) const u8) void {
+    std.posix.munmap(memory);
+}
+
+pub fn sync(memory: []align(page_size) u8) !void {
+    try std.posix.msync(memory, std.posix.MSF.SYNC);
+}
+
+pub fn advise(memory: []align(page_size) u8, advice: Advice) !void {
+    if (comptime builtin.os.tag != .linux) return error.Unsupported;
+    try std.posix.madvise(memory.ptr, memory.len, adviceValue(advice));
+}
+
+fn adviceValue(advice: Advice) u32 {
+    return switch (advice) {
+        .normal => std.posix.MADV.NORMAL,
+        .random => std.posix.MADV.RANDOM,
+        .sequential => std.posix.MADV.SEQUENTIAL,
+        .will_need => std.posix.MADV.WILLNEED,
+        .dont_need => std.posix.MADV.DONTNEED,
+        .dont_fork => std.posix.MADV.DONTFORK,
+        .do_fork => std.posix.MADV.DOFORK,
+        .mergeable => std.posix.MADV.MERGEABLE,
+        .unmergeable => std.posix.MADV.UNMERGEABLE,
+        .hugepage => std.posix.MADV.HUGEPAGE,
+        .no_hugepage => std.posix.MADV.NOHUGEPAGE,
+        .dont_dump => std.posix.MADV.DONTDUMP,
+        .do_dump => std.posix.MADV.DODUMP,
+        .wipe_on_fork => std.posix.MADV.WIPEONFORK,
+        .keep_on_fork => std.posix.MADV.KEEPONFORK,
+        .cold => std.posix.MADV.COLD,
+        .pageout => std.posix.MADV.PAGEOUT,
+    };
+}

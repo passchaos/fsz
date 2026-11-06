@@ -1,0 +1,121 @@
+//! Tests for sparse and extended-attribute copying.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const testing = std.testing;
+const copy = @import("copy.zig");
+const sparse = @import("copy/sparse.zig");
+
+fn reportsHoles(file: Io.File) bool {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const data_rc = linux.lseek(file.handle, 0, 3);
+        if (linux.errno(data_rc) != .SUCCESS) return false;
+        const hole_rc = linux.lseek(file.handle, 4, 4);
+        if (linux.errno(hole_rc) != .SUCCESS) return false;
+        return hole_rc > 4;
+    }
+    return false;
+}
+
+test "sparse copy preserves logical size and content" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    const size: u64 = 1 << 20;
+    {
+        var src = try tmp.dir.createFile(io, "sparse.bin", .{
+            .read = true,
+            .truncate = true,
+        });
+        defer src.close(io);
+        try src.setLength(io, size);
+        try src.writePositionalAll(io, "head", 0);
+        try src.writePositionalAll(io, "tail", size - 4);
+    }
+
+    var probe = try tmp.dir.openFile(io, "sparse.bin", .{ .mode = .read_only });
+    defer probe.close(io);
+    const holes = reportsHoles(probe);
+
+    const stats = try copy.copyTree(a, io, tmp.dir, "sparse.bin", tmp.dir, "sparse-copy.bin", .{
+        .sparse = true,
+    });
+    try testing.expectEqual(@as(usize, 1), stats.files);
+    try testing.expectEqual(size, stats.bytes);
+
+    const dst_stat = try tmp.dir.statFile(io, "sparse-copy.bin", .{});
+    try testing.expectEqual(size, dst_stat.size);
+
+    const data = try tmp.dir.readFileAlloc(io, "sparse-copy.bin", a, .limited(size + 1));
+    defer a.free(data);
+    try testing.expectEqual(@as(usize, @intCast(size)), data.len);
+    try testing.expectEqualStrings("head", data[0..4]);
+    try testing.expectEqualStrings("tail", data[data.len - 4 ..]);
+    for (data[4 .. data.len - 4]) |byte| {
+        if (byte != 0) return error.TestUnexpectedResult;
+    }
+
+    if (holes) {
+        // Filesystems report holes at their own granularity, so only require
+        // that a meaningful hole was skipped rather than an exact byte count.
+        try testing.expect(stats.sparse_bytes > 0);
+        try testing.expect(sparse.supports(probe));
+    }
+}
+
+fn setXattr(path: [*:0]const u8, name: [*:0]const u8, value: []const u8) bool {
+    const linux = std.os.linux;
+    const rc = linux.syscall5(
+        .setxattr,
+        @intFromPtr(path),
+        @intFromPtr(name),
+        @intFromPtr(value.ptr),
+        value.len,
+        0,
+    );
+    return linux.errno(rc) == .SUCCESS;
+}
+
+fn getXattr(path: [*:0]const u8, name: [*:0]const u8, buffer: []u8) ?usize {
+    const linux = std.os.linux;
+    const rc = linux.syscall4(
+        .getxattr,
+        @intFromPtr(path),
+        @intFromPtr(name),
+        @intFromPtr(buffer.ptr),
+        buffer.len,
+    );
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @min(rc, buffer.len);
+}
+
+test "xattr copy preserves user attributes when supported" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "attr-src.txt", .data = "attributes" });
+
+    const src_z = try tmp.dir.realPathFileAlloc(io, "attr-src.txt", a);
+    defer a.free(src_z);
+    if (!setXattr(src_z.ptr, "user.fsz_test", "value")) return error.SkipZigTest;
+
+    const stats = try copy.copyTree(a, io, tmp.dir, "attr-src.txt", tmp.dir, "attr-dst.txt", .{
+        .preserve_xattrs = true,
+    });
+    if (stats.xattrs == 0) return error.SkipZigTest;
+
+    const dst_z = try tmp.dir.realPathFileAlloc(io, "attr-dst.txt", a);
+    defer a.free(dst_z);
+    var buffer: [32]u8 = undefined;
+    const len = getXattr(dst_z.ptr, "user.fsz_test", &buffer) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("value", buffer[0..len]);
+    try testing.expectEqual(@as(usize, 0), stats.xattr_skipped);
+}

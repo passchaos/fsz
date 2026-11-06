@@ -103,3 +103,81 @@ test "inotify recursive watch for new directory" {
     try tmp.dir.writeFile(io, .{ .sub_path = "sub/a.txt", .data = "x" });
     try expectEvent(&w, .created, "sub/a.txt", 5 * std.time.ns_per_s);
 }
+
+test "inotify queue overflow emits overflow event" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    var w = inotify.Inotify.init(testing.allocator, io, path_buf[0..n], .{
+        .max_queue = 1,
+        .coalesce = false,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.SystemResources, error.SystemFdQuotaExceeded, error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    defer w.deinit();
+
+    // Generate far more events than the one-slot queue can hold before the
+    // first read.
+    for (0..128) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "burst-{d}.txt", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    }
+
+    const deadline = nowNs(io) + 5 * std.time.ns_per_s;
+    var found = false;
+    while (nowNs(io) < deadline) {
+        if (try w.next(5 * std.time.ns_per_s)) |ev| {
+            var e = ev;
+            defer e.deinit(testing.allocator);
+            if (e.kind == .overflow and e.overflow) {
+                found = true;
+                break;
+            }
+        } else break;
+    }
+    try testing.expect(found);
+}
+
+test "inotify rescan synthesizes missed created and deleted paths" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "x" });
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    var w = inotify.Inotify.init(testing.allocator, io, path_buf[0..n], .{}) catch |err| switch (err) {
+        error.Unsupported, error.SystemResources, error.SystemFdQuotaExceeded, error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    defer w.deinit();
+
+    // Simulate a missed creation by forgetting an existing path, and a missed
+    // deletion by remembering a path that no longer exists.
+    if (w.snapshot.fetchRemove("kept.txt")) |kv| testing.allocator.free(kv.key);
+    try w.snapshot.put(try testing.allocator.dupe(u8, "ghost.txt"), .file);
+
+    try w.rescan();
+
+    var saw_created = false;
+    var saw_deleted = false;
+    const deadline = nowNs(io) + 5 * std.time.ns_per_s;
+    while (nowNs(io) < deadline and !(saw_created and saw_deleted)) {
+        if (try w.next(1 * std.time.ns_per_s)) |ev| {
+            var e = ev;
+            defer e.deinit(testing.allocator);
+            if (e.kind == .created and std.mem.eql(u8, e.path, "kept.txt")) saw_created = true;
+            if (e.kind == .deleted and std.mem.eql(u8, e.path, "ghost.txt")) saw_deleted = true;
+        } else break;
+    }
+    try testing.expect(saw_created);
+    try testing.expect(saw_deleted);
+}

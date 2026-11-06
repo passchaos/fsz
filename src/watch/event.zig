@@ -9,6 +9,9 @@ pub const Kind = enum {
     modified,
     deleted,
     renamed,
+    /// Synthetic marker: the backend lost track of changes and the caller
+    /// should rescan. Also has `Event.overflow = true`.
+    overflow,
     other,
 };
 
@@ -20,7 +23,7 @@ pub const Event = struct {
     /// pair the move.
     old_path: ?[]u8 = null,
     /// True for the synthetic overflow marker emitted after the bounded
-    /// queue dropped events.
+    /// queue dropped events or the backend reported a loss of tracking.
     overflow: bool = false,
 
     pub fn deinit(self: *Event, allocator: Allocator) void {
@@ -105,7 +108,7 @@ pub const Queue = struct {
         if (self.overflow_pending) {
             self.overflow_pending = false;
             return .{
-                .kind = .other,
+                .kind = .overflow,
                 .path = @constCast(&[_]u8{}),
                 .overflow = true,
             };
@@ -167,7 +170,7 @@ test "queue overflow marker" {
     var overflow = q.pop().?;
     defer overflow.deinit(testing.allocator);
     try testing.expect(overflow.overflow);
-    try testing.expectEqual(Kind.other, overflow.kind);
+    try testing.expectEqual(Kind.overflow, overflow.kind);
     try testing.expectEqualStrings("", overflow.path);
     try testing.expect(q.pop() == null);
 }

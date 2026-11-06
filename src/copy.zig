@@ -3,62 +3,26 @@
 //! `copyTree` copies the object at `src_path` to exactly `dst_path` (no
 //! basename magic). Existing destination directories are merged. Symlinks
 //! are copied, skipped, or followed according to `options.symlinks`.
+//!
+//! Optional Linux features: `sparse` recreates holes with
+//! `SEEK_DATA`/`SEEK_HOLE`, and `preserve_xattrs` copies extended attributes
+//! best-effort. Both degrade explicitly when the platform or filesystem does
+//! not support them.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const sparse_copy = @import("copy/sparse.zig");
+const xattr_copy = @import("copy/xattr.zig");
 
-pub const SymlinkPolicy = enum {
-    /// Recreate the symlink (default).
-    copy,
-    /// Do not copy symlinks.
-    skip,
-    /// Copy the target's contents as a regular file/directory.
-    follow,
-};
+const options_mod = @import("copy/options.zig");
 
-pub const HardlinkPolicy = enum {
-    /// Copy file contents (default).
-    copy,
-    /// Try `link(2)`/`CreateHardLink` and fall back to copying when the
-    /// platform or filesystem rejects hard links.
-    link,
-};
-
-pub const CopyOptions = struct {
-    /// Replace existing destination files/symlinks. Existing directories are
-    /// merged regardless.
-    overwrite: bool = false,
-    /// Copy source permission bits.
-    preserve_mode: bool = true,
-    /// Copy the source modification time onto copied files and directories.
-    /// Hard-linked files share the source inode and therefore already carry
-    /// the source timestamps. Symlink timestamps are not preserved.
-    preserve_times: bool = false,
-    /// Hard-link regular files instead of copying their bytes when possible.
-    hardlinks: HardlinkPolicy = .copy,
-    symlinks: SymlinkPolicy = .copy,
-    /// Recursion guard for followed symlinks.
-    max_depth: usize = 256,
-};
-
-pub const CopyStats = struct {
-    files: usize = 0,
-    dirs: usize = 0,
-    symlinks: usize = 0,
-    skipped: usize = 0,
-    bytes: u64 = 0,
-    /// Files successfully created as hard links.
-    hardlinks: usize = 0,
-    /// Files for which `.hardlinks = .link` was requested but the platform or
-    /// filesystem rejected the link, so their bytes were copied instead.
-    hardlink_fallbacks: usize = 0,
-};
-
-pub const RemoveOptions = struct {
-    /// Missing paths are not an error.
-    ignore_missing: bool = true,
-};
+pub const SymlinkPolicy = options_mod.SymlinkPolicy;
+pub const HardlinkPolicy = options_mod.HardlinkPolicy;
+pub const CopyOptions = options_mod.CopyOptions;
+pub const CopyStats = options_mod.CopyStats;
+pub const RemoveOptions = @import("copy/remove.zig").RemoveOptions;
+pub const removeTree = @import("copy/remove.zig").removeTree;
 
 const Context = struct {
     allocator: Allocator,
@@ -101,19 +65,6 @@ pub fn copyTree(
         else => ctx.stats.skipped += 1,
     }
     return ctx.stats;
-}
-
-/// Removes a file, symlink, or directory tree.
-pub fn removeTree(io: Io, dir: Io.Dir, path_str: []const u8, options: RemoveOptions) !void {
-    if (path_str.len == 0) return error.InvalidPath;
-    _ = dir.statFile(io, path_str, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => {
-            if (options.ignore_missing) return;
-            return err;
-        },
-        else => return err,
-    };
-    try dir.deleteTree(io, path_str);
 }
 
 fn copyDir(
@@ -179,6 +130,18 @@ fn copyDir(
         }
     }
 
+    if (ctx.options.preserve_xattrs) {
+        const outcome = try xattr_copy.copy(
+            ctx.allocator,
+            ctx.io,
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+        );
+        ctx.stats.xattrs += outcome.copied;
+        ctx.stats.xattr_skipped += outcome.skipped;
+    }
     if (ctx.options.preserve_mode) {
         try dst_parent.setFilePermissions(ctx.io, dst_name, src_stat.permissions, .{});
     }
@@ -209,10 +172,47 @@ fn copyFile(
         }
     }
 
-    try src_parent.copyFile(src_name, dst_parent, dst_name, ctx.io, .{
-        .permissions = if (ctx.options.preserve_mode) null else .default_file,
-        .replace = ctx.options.overwrite,
-    });
+    var copied_sparse = false;
+    if (ctx.options.sparse) {
+        const permissions = if (ctx.options.preserve_mode)
+            src_stat.permissions
+        else
+            Io.File.Permissions.default_file;
+        if (sparse_copy.copy(
+            ctx.io,
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+            permissions,
+            ctx.options.overwrite,
+        )) |sparse_bytes| {
+            ctx.stats.sparse_bytes += sparse_bytes;
+            copied_sparse = true;
+        } else |err| switch (err) {
+            error.SparseUnsupported => {},
+            else => return err,
+        }
+    }
+
+    if (!copied_sparse) {
+        try src_parent.copyFile(src_name, dst_parent, dst_name, ctx.io, .{
+            .permissions = if (ctx.options.preserve_mode) null else .default_file,
+            .replace = ctx.options.overwrite,
+        });
+    }
+    if (ctx.options.preserve_xattrs) {
+        const outcome = try xattr_copy.copy(
+            ctx.allocator,
+            ctx.io,
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+        );
+        ctx.stats.xattrs += outcome.copied;
+        ctx.stats.xattr_skipped += outcome.skipped;
+    }
     if (ctx.options.preserve_times) {
         try setFileTimes(ctx, dst_parent, dst_name, src_stat.mtime);
     }
@@ -302,6 +302,10 @@ fn copySymlink(
 
     try dst_parent.symLink(ctx.io, target, dst_name, .{ .is_directory = target_is_dir });
     ctx.stats.symlinks += 1;
+    if (ctx.options.preserve_xattrs) {
+        // Symlink xattrs need llistxattr/lgetxattr/lsetxattr; not implemented.
+        ctx.stats.xattr_skipped += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,4 +479,8 @@ test "copy single file and remove tree" {
     try buildSource(tmp.dir, io);
     try removeTree(io, tmp.dir, "src", .{});
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "src", .{}));
+}
+
+test {
+    _ = @import("copy_test.zig");
 }

@@ -21,7 +21,10 @@ const Allocator = std.mem.Allocator;
 
 pub const event = @import("watch/event.zig");
 pub const filter = @import("watch/filter.zig");
-pub const inotify = @import("watch/inotify.zig");
+pub const inotify = if (builtin.os.tag == .linux)
+    @import("watch/inotify.zig")
+else
+    @import("watch/inotify_unsupported.zig");
 pub const poll = @import("watch/poll.zig");
 
 pub const Event = event.Event;
@@ -62,6 +65,9 @@ pub const Options = struct {
     extensions: []const []const u8 = &.{},
     /// Polling scan interval. Ignored by inotify.
     poll_interval_ns: u64 = 50 * std.time.ns_per_ms,
+    /// Maximum number of entries retained by `rescan()` snapshots. A rescan
+    /// that would exceed this bound emits an overflow event instead.
+    rescan_max_entries: usize = 65536,
     backend: Backend = .auto,
 };
 
@@ -90,6 +96,7 @@ pub const Watcher = struct {
                 .max_queue = options.max_queue,
                 .coalesce = options.coalesce,
                 .poll_interval_ns = options.poll_interval_ns,
+                .rescan_max_entries = options.rescan_max_entries,
             }) },
             .inotify => blk: {
                 if (comptime builtin.os.tag != .linux) return error.Unsupported;
@@ -97,6 +104,7 @@ pub const Watcher = struct {
                     .recursive = options.recursive,
                     .max_queue = options.max_queue,
                     .coalesce = options.coalesce,
+                    .rescan_max_entries = options.rescan_max_entries,
                 }) };
             },
             .auto => blk: {
@@ -105,6 +113,7 @@ pub const Watcher = struct {
                         .recursive = options.recursive,
                         .max_queue = options.max_queue,
                         .coalesce = options.coalesce,
+                        .rescan_max_entries = options.rescan_max_entries,
                     })) |be| {
                         break :blk .{ .inotify = be };
                     } else |err| switch (err) {
@@ -118,6 +127,7 @@ pub const Watcher = struct {
                     .max_queue = options.max_queue,
                     .coalesce = options.coalesce,
                     .poll_interval_ns = options.poll_interval_ns,
+                    .rescan_max_entries = options.rescan_max_entries,
                 }) };
             },
         };
@@ -176,6 +186,18 @@ pub const Watcher = struct {
         return switch (self.impl) {
             .inotify => |*be| be.next(timeout_ns),
             .poll => |*be| be.next(timeout_ns),
+        };
+    }
+
+    /// Re-scans the watched tree and enqueues synthetic created/deleted events
+    /// for differences from the last known snapshot. This is a bounded
+    /// recovery aid, not a journal: modifications and renames are not
+    /// reconstructed. Exceeding `Options.rescan_max_entries` emits an overflow
+    /// event instead.
+    pub fn rescan(self: *Watcher) !void {
+        return switch (self.impl) {
+            .inotify => |*be| be.rescan(),
+            .poll => |*be| be.rescan(),
         };
     }
 
@@ -407,4 +429,39 @@ test "poll backend through Watcher" {
         } else break;
     }
     try testing.expect(found);
+}
+
+test "poll rescan synthesizes created and deleted events" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "old.txt", .data = "old" });
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    var w = try Watcher.init(testing.allocator, io, path_buf[0..n], .{
+        .backend = .poll,
+        // Long enough that only the explicit rescan observes the changes.
+        .poll_interval_ns = 1 * std.time.ns_per_hour,
+        .kinds = .{ .created = true, .deleted = true },
+    });
+    defer w.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "new.txt", .data = "new" });
+    try tmp.dir.deleteFile(io, "old.txt");
+    try w.rescan();
+
+    var saw_created = false;
+    var saw_deleted = false;
+    const deadline = nowNs(io) + 5 * std.time.ns_per_s;
+    while (nowNs(io) < deadline and !(saw_created and saw_deleted)) {
+        if (try w.next(1 * std.time.ns_per_s)) |ev| {
+            var e = ev;
+            defer e.deinit(testing.allocator);
+            if (e.kind == .created and std.mem.eql(u8, e.path, "new.txt")) saw_created = true;
+            if (e.kind == .deleted and std.mem.eql(u8, e.path, "old.txt")) saw_deleted = true;
+        } else break;
+    }
+    try testing.expect(saw_created);
+    try testing.expect(saw_deleted);
 }

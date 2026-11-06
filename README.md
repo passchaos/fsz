@@ -14,14 +14,14 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | --- | --- |
 | `atomic` | Same-directory temp file + rename; `sync_data`, `sync_dir`, `mode`, `preserve_mode`, cross-device `fallback_copy`; absolute-path helper |
 | `temp` | Unique file/dir names with prefix/suffix; `Guard` removal on deinit |
-| `path` | `normalize`, `join`, `resolve`, `isSubpath`, `isAbsolute`, `extension`, `stem`, `withExtension`, `basename`, `dirname`, `relative`, `sanitizeRelative` |
+| `path` | `normalize`, `join`, `resolve`, `isSubpath`, `isAbsolute`, `extension`, `stem`, `withExtension`, `basename`, `dirname`, `relative`, `sanitizeRelative`; `path.windows` lexical drive/UNC helpers |
 | `glob` | `matches` (`*`, `?`, `**`, `[abc]`, `[a-z]`, `[!a]`) and `matchesWith` (escapes, `{a,b}`, case-insensitive) |
 | `walk` | Sorted recursive collection with depth/follow/include/extension/hidden filters and metadata |
 | `durable` | `syncFile`, `syncDir`, `syncPath` |
-| `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `resize`, `advise`, `deinit` |
+| `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `resize` (grow/shrink), `advise`, `deinit` |
 | `lock` | Whole-file Linux OFD/fcntl locks, exclusive/shared, blocking/try/timeout |
-| `watch` | Linux inotify recursive watches + polling fallback, bounded/coalescing queue, debounce/kind/suffix filters |
-| `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; recursive remove |
+| `watch` | Linux inotify recursive watches + polling fallback, bounded/coalescing queue, debounce/kind/suffix filters, overflow marker, `rescan` |
+| `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux xattrs; recursive remove |
 
 ## Usage
 
@@ -70,7 +70,10 @@ wins.
 `fallback_copy = false` by default. When true, a rename that fails with
 `error.CrossDevice` is retried by writing a fresh temporary file in the target
 directory, syncing it, and renaming that file. Normal same-directory renames
-remain the atomic fast path.
+remain the atomic fast path. The temporary file is always created in the
+target directory, so writing to a target on another mount (for example
+`/dev/shm` from `/tmp`) still uses a same-directory rename; the integration
+suite verifies this when the two paths are on different devices.
 
 ### Watching
 
@@ -95,7 +98,14 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
 
 - Events own their `path`/`old_path`; free with `Event.deinit(alloc)`.
 - The queue is bounded (`max_queue`); dropped events produce one synthetic
-  `kind = .other` event with `overflow = true` and an empty path.
+  `kind = .overflow` event with `overflow = true` and an empty path.
+- `IN_Q_OVERFLOW` from inotify and polling scan failures also emit
+  `kind = .overflow`. Call `watcher.rescan()` to synthesize created/deleted
+  events for changes since the last known snapshot.
+- `rescan()` is a bounded recovery aid, not a journal. It reports created and
+  deleted paths (renames appear as delete + create) and is limited by
+  `rescan_max_entries` (default 65536); exceeding the limit emits another
+  overflow event instead of updating the snapshot.
 - Adjacent duplicate events are coalesced by default.
 - `debounce_ns` coalesces events for the same path: the first event is
   delivered and later events for that path inside the window are dropped. The
@@ -105,8 +115,8 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
   `.kinds = .{ .modified = true }` selects modified events only; the default is
   `.all`.
 - `extensions` filters by path suffix (`std.mem.endsWith`). An empty slice
-  means all paths. The slice is borrowed. Overflow markers bypass suffix
-  filtering so they are not lost.
+  means all paths. The slice is borrowed. Overflow markers bypass both kind and
+  suffix filtering so they are not lost.
 - On Linux `.auto` uses inotify. Other platforms, or when inotify setup fails,
   fall back to polling.
 - Inotify watches directories recursively and adds watches for new
@@ -158,7 +168,17 @@ and `.follow`. Followed directory cycles are cut by canonical path.
 platform hard link for regular files and falls back to a byte copy when the
 filesystem rejects it; `CopyStats.hardlinks` and
 `CopyStats.hardlink_fallbacks` report both outcomes. Hard-linked files share
-the source inode, so mode and timestamps are inherently shared.
+the source inode, so mode, timestamps, and xattrs are inherently shared.
+
+`sparse = true` uses Linux `SEEK_DATA`/`SEEK_HOLE` to recreate holes instead of
+writing zeroes. `CopyStats.sparse_bytes` counts source bytes represented as
+holes. Filesystems without the seek extensions fall back to a normal byte copy
+with `sparse_bytes == 0`.
+
+`preserve_xattrs = true` copies Linux extended attributes via
+`listxattr`/`getxattr`/`setxattr`. Unsupported filesystems, denied attributes,
+and unsupported symlink xattrs increment `CopyStats.xattr_skipped` instead of
+failing the copy; `CopyStats.xattrs` counts attributes written.
 
 ### Paths, globs, and mappings
 
@@ -170,13 +190,20 @@ the source inode, so mode and timestamps are inherently shared.
   `""` removes it. `"md"` and `".md"` are equivalent. This is POSIX-first:
   Windows drive/UNC prefixes are recognized by `isAbsolute`/`normalize`, but
   Windows path semantics are not fully emulated on other hosts.
+- `path.windows` is a platform-independent lexical namespace for Windows
+  paths. `isAbsolute`, `normalize`, `resolve`, and `isSubpath` understand
+  drive letters (`C:\`), drive-relative paths (`C:foo`), UNC roots
+  (`\\server\share`), both separators, and `..` clamping at absolute roots.
+  These functions run identically on Linux and Windows hosts.
 - `glob.matchesWith(pattern, path, .{ .case_insensitive, .brace_expansion, .escape })`
   adds `\*`/`\?`/`\[` escapes and nested `{a,b}` alternatives. Brace nesting is
   bounded to 8 levels. `glob.matches` keeps the historical unescaped,
   non-brace-expanding behavior.
 - `mmap.Map.openWindow(io, path, .{ .offset, .len, .writable })` maps a
   page-aligned subrange; `len == 0` means "to end of file".
-  `Map.resize(new_len)` is limited to writable maps covering the whole file.
+  `Map.resize(new_len)` is limited to writable maps covering the whole file
+  and returns `error.InvalidResize` for window maps. Growing extends the file
+  before remapping; shrinking remaps before truncating.
   `Map.advise(Advice)` maps to Linux `madvise`; other platforms return
   `error.Unsupported`.
 
@@ -198,12 +225,18 @@ the source inode, so mode and timestamps are inherently shared.
   deeper braces are literal.
 - `isSubpath` is lexical and bounded to 256 components (larger inputs report
   not-contained). It does not resolve symlinks.
+- `path.windows` is lexical only: it does not consult the current directory of
+  a drive, so a drive-relative `D:foo` resolved against a `C:` base is
+  normalized on its own. `isSubpath` is strict (equal paths are false) and
+  case-insensitive.
 - `withExtension` is POSIX-first. Windows drive/UNC prefixes are handled by
   `isAbsolute`/`normalize`, but full Windows path semantics are not emulated
-  on POSIX hosts.
+  on POSIX hosts; use `path.windows` for that.
 - `mmap` window mappings have a fixed length; only whole-file writable maps
-  support `resize`. If the remap inside `resize` fails, the old mapping has
-  already been released and the map is left empty. `advise` is Linux-only.
+  support `resize` (`error.InvalidResize` otherwise). If a remap inside
+  `resize` fails, the old mapping has already been released and the map is
+  left empty. `advise` is Linux-only. Non-POSIX platforms return
+  `error.Unsupported` for mapping operations; the module still compiles.
 - `mmap` does not grow files implicitly; zero-length files map as an empty
   slice.
 - `watch` debouncing is leading-edge: the first event for a path is delivered
@@ -223,9 +256,12 @@ the source inode, so mode and timestamps are inherently shared.
 ```sh
 zig build test
 zig build test -Doptimize=ReleaseSafe
+zig build test -Doptimize=ReleaseFast
 zig build test-watch          # focused watcher tests
 zig build test-path           # any module: test-atomic, test-glob, ...
 ```
 
-Current suite: 78 unit tests + 5 integration tests (83 total) in both Debug
-and ReleaseSafe.
+Current suite: 92 unit tests + 6 integration tests (98 total) in Debug,
+ReleaseSafe, and ReleaseFast. Windows and macOS compile-check with
+`zig test src/root.zig -target ... -fno-emit-bin`; runtime tests are Linux-first
+and skip unsupported backends.

@@ -17,7 +17,10 @@ pub const Config = struct {
     max_queue: usize = 1024,
     coalesce: bool = true,
     poll_interval_ns: u64 = 50 * std.time.ns_per_ms,
+    rescan_max_entries: usize = 65536,
 };
+
+const ScanMode = enum { normal, rescan };
 
 const State = struct {
     kind: Io.File.Kind,
@@ -39,6 +42,7 @@ pub const Poll = struct {
     queue: event.Queue,
     snapshot: std.StringHashMap(State),
     last_scan_ns: i96,
+    rescan_max_entries: usize,
 
     pub fn init(allocator: Allocator, io: Io, path_str: []const u8, config: Config) !Poll {
         const cwd = Io.Dir.cwd();
@@ -73,10 +77,11 @@ pub const Poll = struct {
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .snapshot = .init(allocator),
             .last_scan_ns = nowNs(io),
+            .rescan_max_entries = @max(config.rescan_max_entries, 1),
         };
         errdefer self.deinit();
 
-        try self.scan();
+        try self.scan(.normal);
         self.last_scan_ns = nowNs(io);
         return self;
     }
@@ -101,7 +106,10 @@ pub const Poll = struct {
         while (true) {
             const now = nowNs(self.io);
             if (now - self.last_scan_ns >= self.interval_ns) {
-                try self.scan();
+                self.scan(.normal) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => self.queue.notifyOverflow(),
+                };
                 self.last_scan_ns = nowNs(self.io);
                 if (self.queue.pop()) |ev| return ev;
             }
@@ -117,7 +125,19 @@ pub const Poll = struct {
         }
     }
 
-    fn scan(self: *Poll) !void {
+    /// Forces an immediate snapshot diff and enqueues synthetic created and
+    /// deleted events. Unlike the periodic scan, modifications and renames are
+    /// not reported; a rename appears as delete + create. This is a bounded
+    /// recovery aid, not a journal.
+    pub fn rescan(self: *Poll) !void {
+        self.scan(.rescan) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => self.queue.notifyOverflow(),
+        };
+        self.last_scan_ns = nowNs(self.io);
+    }
+
+    fn scan(self: *Poll, mode: ScanMode) !void {
         var entries_opt: ?[]walk.Entry = null;
         defer if (entries_opt) |entries| walk.free(self.allocator, entries);
 
@@ -135,6 +155,11 @@ pub const Poll = struct {
             });
         }
         const entries: []const walk.Entry = if (entries_opt) |e| e else &.{};
+
+        if (mode == .rescan and entries.len > self.rescan_max_entries) {
+            self.queue.notifyOverflow();
+            return;
+        }
 
         var new_map: std.StringHashMap(State) = .init(self.allocator);
         errdefer freeMap(self.allocator, &new_map);
@@ -165,7 +190,9 @@ pub const Poll = struct {
         for (entries) |entry| {
             if (!self.accepted(entry.path)) continue;
             if (self.snapshot.get(entry.path)) |old| {
-                if (old.kind != entry.kind or old.size != entry.size or old.mtime != entry.mtime) {
+                if (mode == .normal and
+                    (old.kind != entry.kind or old.size != entry.size or old.mtime != entry.mtime))
+                {
                     try modified.append(self.allocator, entry.path);
                 }
             } else {
@@ -177,42 +204,50 @@ pub const Poll = struct {
         std.mem.sort([]const u8, created.items, {}, lessThanStr);
         std.mem.sort([]const u8, modified.items, {}, lessThanStr);
 
-        // Pair delete+create with the same inode as a rename.
-        var by_inode: std.AutoHashMap(u64, []const u8) = .init(self.allocator);
-        defer by_inode.deinit();
-        for (created.items) |p| {
-            const st = new_map.get(p).?;
-            if (st.inode != 0) try by_inode.put(st.inode, p);
-        }
-        var paired: std.StringHashMap(void) = .init(self.allocator);
-        defer paired.deinit();
+        if (mode == .normal) {
+            // Pair delete+create with the same inode as a rename.
+            var by_inode: std.AutoHashMap(u64, []const u8) = .init(self.allocator);
+            defer by_inode.deinit();
+            for (created.items) |p| {
+                const st = new_map.get(p).?;
+                if (st.inode != 0) try by_inode.put(st.inode, p);
+            }
+            var paired: std.StringHashMap(void) = .init(self.allocator);
+            defer paired.deinit();
 
-        for (deleted.items) |old_path| {
-            const old_state = self.snapshot.get(old_path).?;
-            if (old_state.inode != 0) {
-                if (by_inode.get(old_state.inode)) |new_path| {
-                    if (!paired.contains(new_path)) {
-                        try paired.put(new_path, {});
-                        const new_copy = try self.allocator.dupe(u8, new_path);
-                        const old_copy = self.allocator.dupe(u8, old_path) catch |err| {
-                            self.allocator.free(new_copy);
-                            return err;
-                        };
-                        try self.queue.push(.renamed, new_copy, old_copy);
-                        continue;
+            for (deleted.items) |old_path| {
+                const old_state = self.snapshot.get(old_path).?;
+                if (old_state.inode != 0) {
+                    if (by_inode.get(old_state.inode)) |new_path| {
+                        if (!paired.contains(new_path)) {
+                            try paired.put(new_path, {});
+                            const new_copy = try self.allocator.dupe(u8, new_path);
+                            const old_copy = self.allocator.dupe(u8, old_path) catch |err| {
+                                self.allocator.free(new_copy);
+                                return err;
+                            };
+                            try self.queue.push(.renamed, new_copy, old_copy);
+                            continue;
+                        }
                     }
                 }
+                try self.queue.push(.deleted, try self.allocator.dupe(u8, old_path), null);
             }
-            try self.queue.push(.deleted, try self.allocator.dupe(u8, old_path), null);
+            for (created.items) |p| {
+                if (paired.contains(p)) continue;
+                try self.queue.push(.created, try self.allocator.dupe(u8, p), null);
+            }
+            for (modified.items) |p| {
+                try self.queue.push(.modified, try self.allocator.dupe(u8, p), null);
+            }
+        } else {
+            for (deleted.items) |old_path| {
+                try self.queue.push(.deleted, try self.allocator.dupe(u8, old_path), null);
+            }
+            for (created.items) |p| {
+                try self.queue.push(.created, try self.allocator.dupe(u8, p), null);
+            }
         }
-        for (created.items) |p| {
-            if (paired.contains(p)) continue;
-            try self.queue.push(.created, try self.allocator.dupe(u8, p), null);
-        }
-        for (modified.items) |p| {
-            try self.queue.push(.modified, try self.allocator.dupe(u8, p), null);
-        }
-
         freeMap(self.allocator, &self.snapshot);
         self.snapshot = new_map;
     }

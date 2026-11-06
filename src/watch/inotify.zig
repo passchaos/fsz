@@ -13,11 +13,13 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const event = @import("event.zig");
 const path = @import("../path.zig");
+const rescan_impl = @import("inotify_rescan.zig");
 
 pub const Config = struct {
     recursive: bool = true,
     max_queue: usize = 1024,
     coalesce: bool = true,
+    rescan_max_entries: usize = 65536,
 };
 
 const rename_grace_ns: i96 = 20 * std.time.ns_per_ms;
@@ -40,6 +42,10 @@ pub const Inotify = struct {
     queue: event.Queue,
     watches: std.AutoHashMap(i32, []u8),
     pending: std.AutoHashMap(u32, Pending),
+    /// Last known paths (relative to `root_abs`) and their kinds. Used by
+    /// `rescan` to synthesize created/deleted events.
+    snapshot: std.StringHashMap(Io.File.Kind),
+    rescan_max_entries: usize,
     read_buf: [16 * 1024]u8 = undefined,
 
     pub fn init(allocator: Allocator, io: Io, path_str: []const u8, config: Config) !Inotify {
@@ -88,9 +94,12 @@ pub const Inotify = struct {
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .watches = .init(allocator),
             .pending = .init(allocator),
+            .snapshot = .init(allocator),
+            .rescan_max_entries = @max(config.rescan_max_entries, 1),
         };
         errdefer self.deinit();
 
+        try self.putSnapshot("", .directory);
         try self.addWatchTree(self.root_abs, "", false, 0);
         return self;
     }
@@ -104,11 +113,23 @@ pub const Inotify = struct {
         while (watch_it.next()) |kv| self.allocator.free(kv.value_ptr.*);
         self.watches.deinit();
 
+        self.clearSnapshot();
+        self.snapshot.deinit();
+
         self.queue.deinit();
         _ = linux.close(self.fd);
         self.allocator.free(self.root_abs);
         if (self.file_filter) |f| self.allocator.free(f);
         self.* = undefined;
+    }
+
+    /// Re-scans the watched tree and enqueues synthetic created/deleted events
+    /// for paths that appeared or disappeared since the last known snapshot.
+    /// This is a bounded recovery aid, not a journal; the snapshot is limited
+    /// by `Config.rescan_max_entries`. Exceeding the limit emits an overflow
+    /// event and leaves the snapshot unchanged.
+    pub fn rescan(self: *Inotify) !void {
+        return rescan_impl.rescan(self);
     }
 
     /// Waits up to `timeout_ns` for an event. `std.math.maxInt(u64)` waits
@@ -205,6 +226,7 @@ pub const Inotify = struct {
         if (name.len == 0) {
             // Self events on a watched directory (root delete/move/unmount).
             if (ev.mask & (linux.IN.DELETE_SELF | linux.IN.MOVE_SELF | linux.IN.UNMOUNT) != 0) {
+                self.clearSnapshot();
                 if (ev.mask & linux.IN.UNMOUNT != 0) {
                     try self.queue.push(.other, try self.allocator.dupe(u8, ""), null);
                 } else {
@@ -220,6 +242,7 @@ pub const Inotify = struct {
             errdefer self.allocator.free(old_rel);
 
             if (ev.mask & linux.IN.ISDIR != 0) self.removeWatchTree(old_rel) catch {};
+            self.removeSnapshotTree(old_rel);
 
             if (self.pending.fetchRemove(ev.cookie)) |old| self.allocator.free(old.value.old_path);
             try self.pending.put(ev.cookie, .{
@@ -234,6 +257,9 @@ pub const Inotify = struct {
 
             if (self.pending.fetchRemove(ev.cookie)) |kv| {
                 const old_path = kv.value.old_path;
+                if (self.nameAccepted(name)) {
+                    try self.putSnapshot(new_rel, kindFromMask(ev.mask));
+                }
                 try self.queue.push(.renamed, new_rel, old_path);
                 if (ev.mask & linux.IN.ISDIR != 0) {
                     const abs = try path.join(self.allocator, &.{ self.root_abs, new_rel });
@@ -247,6 +273,7 @@ pub const Inotify = struct {
                 self.allocator.free(new_rel);
                 return;
             }
+            try self.putSnapshot(new_rel, kindFromMask(ev.mask));
             if (ev.mask & linux.IN.ISDIR != 0) {
                 const abs = try path.join(self.allocator, &.{ self.root_abs, new_rel });
                 defer self.allocator.free(abs);
@@ -259,6 +286,7 @@ pub const Inotify = struct {
         if (ev.mask & linux.IN.CREATE != 0) {
             if (!self.nameAccepted(name)) return;
             const rel = try path.join(self.allocator, &.{ rel_dir, name });
+            try self.putSnapshot(rel, kindFromMask(ev.mask));
             if (ev.mask & linux.IN.ISDIR != 0) {
                 const abs = try path.join(self.allocator, &.{ self.root_abs, rel });
                 defer self.allocator.free(abs);
@@ -270,7 +298,9 @@ pub const Inotify = struct {
 
         if (ev.mask & linux.IN.DELETE != 0) {
             if (!self.nameAccepted(name)) return;
-            try self.queue.push(.deleted, try path.join(self.allocator, &.{ rel_dir, name }), null);
+            const rel = try path.join(self.allocator, &.{ rel_dir, name });
+            self.removeSnapshotTree(rel);
+            try self.queue.push(.deleted, rel, null);
             return;
         }
 
@@ -290,12 +320,12 @@ pub const Inotify = struct {
         }
     }
 
-    fn nameAccepted(self: *const Inotify, name: []const u8) bool {
+    pub fn nameAccepted(self: *const Inotify, name: []const u8) bool {
         if (self.file_filter) |filter| return std.mem.eql(u8, name, filter);
         return true;
     }
 
-    fn addWatchTree(
+    pub fn addWatchTree(
         self: *Inotify,
         abs_dir: []const u8,
         rel_dir: []const u8,
@@ -350,7 +380,7 @@ pub const Inotify = struct {
         }
     }
 
-    fn removeWatchTree(self: *Inotify, rel_prefix: []const u8) !void {
+    pub fn removeWatchTree(self: *Inotify, rel_prefix: []const u8) !void {
         var to_remove: std.ArrayList(i32) = .empty;
         defer to_remove.deinit(self.allocator);
 
@@ -392,7 +422,44 @@ pub const Inotify = struct {
         }
         return min;
     }
+
+    fn putSnapshot(self: *Inotify, rel: []const u8, kind: Io.File.Kind) !void {
+        if (self.snapshot.getPtr(rel)) |slot| {
+            slot.* = kind;
+            return;
+        }
+        const key = try self.allocator.dupe(u8, rel);
+        errdefer self.allocator.free(key);
+        try self.snapshot.put(key, kind);
+    }
+
+    fn removeSnapshotTree(self: *Inotify, rel: []const u8) void {
+        if (rel.len == 0) {
+            self.clearSnapshot();
+            return;
+        }
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(self.allocator);
+
+        var it = self.snapshot.keyIterator();
+        while (it.next()) |key| {
+            if (isUnder(key.*, rel)) stale.append(self.allocator, key.*) catch return;
+        }
+        for (stale.items) |key| {
+            if (self.snapshot.fetchRemove(key)) |kv| self.allocator.free(kv.key);
+        }
+    }
+
+    pub fn clearSnapshot(self: *Inotify) void {
+        var it = self.snapshot.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.snapshot.clearRetainingCapacity();
+    }
 };
+
+fn kindFromMask(mask: u32) Io.File.Kind {
+    return if (mask & linux.IN.ISDIR != 0) .directory else .file;
+}
 
 fn isUnder(rel: []const u8, prefix: []const u8) bool {
     if (prefix.len == 0) return true;

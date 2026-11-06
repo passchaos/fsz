@@ -8,11 +8,12 @@ const event = @import("event.zig");
 
 /// Bitmask of event kinds to deliver. All fields default to false, so
 /// `.kinds = .{ .modified = true }` selects modified events only.
-pub const KindFilter = packed struct(u5) {
+pub const KindFilter = packed struct(u6) {
     created: bool = false,
     modified: bool = false,
     deleted: bool = false,
     renamed: bool = false,
+    overflow: bool = false,
     other: bool = false,
 
     pub const all: KindFilter = .{
@@ -20,6 +21,7 @@ pub const KindFilter = packed struct(u5) {
         .modified = true,
         .deleted = true,
         .renamed = true,
+        .overflow = true,
         .other = true,
     };
 
@@ -29,13 +31,14 @@ pub const KindFilter = packed struct(u5) {
             .modified => self.modified,
             .deleted => self.deleted,
             .renamed => self.renamed,
+            .overflow => self.overflow,
             .other => self.other,
         };
     }
 
     pub fn isAll(self: KindFilter) bool {
         return self.created and self.modified and self.deleted and
-            self.renamed and self.other;
+            self.renamed and self.overflow and self.other;
     }
 };
 
@@ -46,8 +49,9 @@ pub const Filter = struct {
     extensions: []const []const u8 = &.{},
 
     pub fn accepts(self: Filter, ev: *const event.Event) bool {
+        if (ev.overflow) return true;
         if (!self.kinds.accepts(ev.kind)) return false;
-        if (ev.overflow or ev.path.len == 0) return true;
+        if (ev.path.len == 0) return true;
         if (self.extensions.len == 0) return true;
         for (self.extensions) |ext| {
             if (std.mem.endsWith(u8, ev.path, ext)) return true;
@@ -132,17 +136,19 @@ const testing = std.testing;
 test "kind filter bitmask" {
     try testing.expect(KindFilter.all.accepts(.created));
     try testing.expect(KindFilter.all.accepts(.other));
+    try testing.expect(KindFilter.all.accepts(.overflow));
 
     const modified_only: KindFilter = .{ .modified = true };
     try testing.expect(modified_only.accepts(.modified));
     try testing.expect(!modified_only.accepts(.created));
     try testing.expect(!modified_only.accepts(.deleted));
     try testing.expect(!modified_only.accepts(.renamed));
+    try testing.expect(!modified_only.accepts(.overflow));
     try testing.expect(!modified_only.accepts(.other));
     try testing.expect(!modified_only.isAll());
 
     const none: KindFilter = .{};
-    for ([_]event.Kind{ .created, .modified, .deleted, .renamed, .other }) |kind| {
+    for ([_]event.Kind{ .created, .modified, .deleted, .renamed, .overflow, .other }) |kind| {
         try testing.expect(!none.accepts(kind));
     }
 }
@@ -157,11 +163,13 @@ test "extension filter uses suffixes and keeps overflow" {
     try testing.expect((Filter{}).accepts(&ev));
 
     var overflow: event.Event = .{
-        .kind = .other,
+        .kind = .overflow,
         .path = @constCast(""),
         .overflow = true,
     };
     try testing.expect((Filter{ .extensions = &.{".zig"} }).accepts(&overflow));
+    // Overflow markers bypass kind filters so recovery is never hidden.
+    try testing.expect((Filter{ .kinds = .{ .modified = true } }).accepts(&overflow));
 }
 
 test "debouncer leading edge and window expiry" {
