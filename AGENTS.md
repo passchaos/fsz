@@ -25,6 +25,7 @@ src/
   atomic.zig      atomic replace
   temp.zig        unique temp files/dirs + Guard
   path.zig        lexical path helpers
+  path_test.zig   path tests (imported by path.zig)
   glob.zig        glob matcher
   walk.zig        deterministic sorted walk
   durable.zig     fsync barriers
@@ -32,6 +33,7 @@ src/
   lock.zig        Linux OFD locks
   watch.zig       public watcher facade
   watch/event.zig shared event queue
+  watch/filter.zig kind/suffix filters + per-path debouncer
   watch/inotify.zig Linux backend
   watch/poll.zig  portable polling backend
   copy.zig        recursive copy/remove
@@ -48,12 +50,20 @@ steps over one giant file.
 
 - Errors are Zig error sets; do not swallow I/O errors except explicitly
   documented best-effort cleanup and race handling.
-- `atomic.writeFile` defaults: `sync_data = true`, `sync_dir = false`.
+- `atomic.writeFile` defaults: `sync_data = true`, `sync_dir = false`,
+  `preserve_mode = true`, `fallback_copy = false`.
 - `walk.collect` returns a sorted `[]Entry`; free with `walk.free`.
 - `watch` coalesces adjacent duplicates and emits an overflow marker when the
-  bounded queue drops events.
-- `lock.Wait` uses `@"try"` because `try` is a Zig keyword.
+  bounded queue drops events. `debounce_ns` is leading-edge per path; `kinds`
+  is a false-by-default bitmask with `.all` as the default; `extensions` is a
+  borrowed suffix slice.
+- `lock.Wait` uses `@"try"` because `try` is a Zig keyword. `.timeout` is only
+  valid with `acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified`.
 - `copy.copyTree` copies to exactly `dst_path`; it does not append a basename.
+  `hardlinks = .link` falls back to a byte copy and reports both counters.
+- `path.isSubpath` is strict (equal paths are false) and bounded to 256
+  components; `glob.matches` keeps its historical unescaped behavior while
+  `glob.matchesWith` adds options.
 
 ## Validation rules
 
@@ -66,10 +76,13 @@ steps over one giant file.
    - `zig build test -Doptimize=ReleaseSafe`
 4. Watcher tests must use generous timeouts and skip cleanly when the
    backend/filesystem is unavailable (`error.SkipZigTest`).
-5. Do not commit with failing tests or claims of unimplemented features.
-6. Keep `.zig-cache/` and `zig-out/` out of git.
+5. Run watcher and lock tests repeatedly (at least 5x) to catch timing
+   flakiness: `zig build test-watch` and `zig build test-lock`.
+6. Do not commit with failing tests or claims of unimplemented features.
+7. Keep `.zig-cache/` and `zig-out/` out of git.
 
 ## Commit
 
-`fsz: filesystem primitives` is the initial commit message. Commit only after
-both Debug and ReleaseSafe gates pass.
+`fsz: filesystem primitives` was the initial commit message. Use a descriptive
+message for follow-up commits. Commit only after both Debug and ReleaseSafe
+gates pass.

@@ -12,16 +12,16 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 
 | Module | Scope |
 | --- | --- |
-| `atomic` | Same-directory temp file + rename; `sync_data`, `sync_dir`, `mode`; absolute-path helper |
+| `atomic` | Same-directory temp file + rename; `sync_data`, `sync_dir`, `mode`, `preserve_mode`, cross-device `fallback_copy`; absolute-path helper |
 | `temp` | Unique file/dir names with prefix/suffix; `Guard` removal on deinit |
-| `path` | `normalize`, `join`, `isAbsolute`, `extension`, `stem`, `basename`, `dirname`, `relative`, `sanitizeRelative` |
-| `glob` | `*`, `?`, `**`, `[abc]`, `[a-z]`, `[!a]`, case-sensitive |
+| `path` | `normalize`, `join`, `resolve`, `isSubpath`, `isAbsolute`, `extension`, `stem`, `withExtension`, `basename`, `dirname`, `relative`, `sanitizeRelative` |
+| `glob` | `matches` (`*`, `?`, `**`, `[abc]`, `[a-z]`, `[!a]`) and `matchesWith` (escapes, `{a,b}`, case-insensitive) |
 | `walk` | Sorted recursive collection with depth/follow/include/extension/hidden filters and metadata |
 | `durable` | `syncFile`, `syncDir`, `syncPath` |
-| `mmap` | Read-only and shared read-write mappings; `bytes`, `bytesMut`, `flush`, `deinit` |
-| `lock` | Whole-file Linux OFD/fcntl locks, exclusive/shared, blocking/try |
-| `watch` | Linux inotify recursive watches + polling fallback, bounded/coalescing queue |
-| `copy` | Recursive copy with overwrite/mode/symlink policies; recursive remove |
+| `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `resize`, `advise`, `deinit` |
+| `lock` | Whole-file Linux OFD/fcntl locks, exclusive/shared, blocking/try/timeout |
+| `watch` | Linux inotify recursive watches + polling fallback, bounded/coalescing queue, debounce/kind/suffix filters |
+| `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; recursive remove |
 
 ## Usage
 
@@ -63,7 +63,14 @@ optionally fsyncs the directory. On any failure the temp file is removed.
 `writeFileAbsolute` is a convenience wrapper for absolute paths.
 
 `mode` is a `std.Io.File.Permissions`; on POSIX use `.fromMode(0o600)`.
-Replacing a file also replaces its permissions.
+With `preserve_mode = true` (the default) and `mode == null`, replacing an
+existing regular file keeps its permission bits. An explicit `mode` always
+wins.
+
+`fallback_copy = false` by default. When true, a rename that fails with
+`error.CrossDevice` is retried by writing a fresh temporary file in the target
+directory, syncing it, and renaming that file. Normal same-directory renames
+remain the atomic fast path.
 
 ### Watching
 
@@ -71,6 +78,9 @@ Replacing a file also replaces its permissions.
 var watcher = try fsz.watch.Watcher.init(alloc, io, "src", .{
     .recursive = true,
     .poll_interval_ns = 50 * std.time.ns_per_ms,
+    .debounce_ns = 100 * std.time.ns_per_ms,
+    .kinds = .{ .created = true, .modified = true, .deleted = true },
+    .extensions = &.{ ".zig", ".zon" },
 });
 defer watcher.deinit();
 
@@ -87,6 +97,16 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
 - The queue is bounded (`max_queue`); dropped events produce one synthetic
   `kind = .other` event with `overflow = true` and an empty path.
 - Adjacent duplicate events are coalesced by default.
+- `debounce_ns` coalesces events for the same path: the first event is
+  delivered and later events for that path inside the window are dropped. The
+  window restarts when a later event is delivered after expiry. `0` disables
+  debouncing.
+- `kinds` is a `KindFilter` bitmask. Fields default to false, so
+  `.kinds = .{ .modified = true }` selects modified events only; the default is
+  `.all`.
+- `extensions` filters by path suffix (`std.mem.endsWith`). An empty slice
+  means all paths. The slice is borrowed. Overflow markers bypass suffix
+  filtering so they are not lost.
 - On Linux `.auto` uses inotify. Other platforms, or when inotify setup fails,
   fall back to polling.
 - Inotify watches directories recursively and adds watches for new
@@ -99,12 +119,24 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
 ```zig
 var lock = try fsz.lock.FileLock.acquire(io, "db.lock", .exclusive, .@"try");
 defer lock.deinit();
+
+// Poll a non-blocking lock until a deadline.
+var timed = try fsz.lock.FileLock.acquireTimeout(
+    io,
+    "db.lock",
+    .exclusive,
+    250 * std.time.ns_per_ms,
+);
+defer timed.deinit();
 ```
 
 Linux uses open-file-description `F_OFD_SETLK`/`F_OFD_SETLKW` on a whole file.
 Missing lock files are created but never truncated. `@"try"` returns
-`error.WouldBlock` when the lock is held. On non-Linux platforms `acquire`
-returns `error.Unsupported`.
+`error.WouldBlock` when the lock is held. `acquireTimeout` polls every
+millisecond and returns `error.WouldBlock` at the deadline; a timeout of 0 is a
+single non-blocking attempt. The `.timeout` value of `Wait` is only valid with
+`acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified` for it. On
+non-Linux platforms both return `error.Unsupported`.
 
 ### Copy and remove
 
@@ -112,6 +144,8 @@ returns `error.Unsupported`.
 _ = try fsz.copy.copyTree(alloc, io, src_dir, "data", dst_dir, "backup", .{
     .overwrite = true,
     .preserve_mode = true,
+    .preserve_times = true,
+    .hardlinks = .link,
     .symlinks = .copy,
 });
 try fsz.copy.removeTree(io, dst_dir, "backup", .{});
@@ -120,6 +154,31 @@ try fsz.copy.removeTree(io, dst_dir, "backup", .{});
 `copyTree` copies the object at `src_path` to exactly `dst_path`; existing
 destination directories are merged. Symlink policies are `.copy`, `.skip`,
 and `.follow`. Followed directory cycles are cut by canonical path.
+`preserve_times` copies file and directory mtimes. `hardlinks = .link` tries a
+platform hard link for regular files and falls back to a byte copy when the
+filesystem rejects it; `CopyStats.hardlinks` and
+`CopyStats.hardlink_fallbacks` report both outcomes. Hard-linked files share
+the source inode, so mode and timestamps are inherently shared.
+
+### Paths, globs, and mappings
+
+- `path.resolve(base, p)` lexically joins and normalizes; absolute `p` wins.
+- `path.isSubpath(parent, child)` is strict lexical containment. Equal paths
+  return false, `..` is resolved first, and relative/absolute mismatches are
+  rejected. It considers up to 256 components.
+- `path.withExtension(path, ext)` replaces the final extension or appends one;
+  `""` removes it. `"md"` and `".md"` are equivalent. This is POSIX-first:
+  Windows drive/UNC prefixes are recognized by `isAbsolute`/`normalize`, but
+  Windows path semantics are not fully emulated on other hosts.
+- `glob.matchesWith(pattern, path, .{ .case_insensitive, .brace_expansion, .escape })`
+  adds `\*`/`\?`/`\[` escapes and nested `{a,b}` alternatives. Brace nesting is
+  bounded to 8 levels. `glob.matches` keeps the historical unescaped,
+  non-brace-expanding behavior.
+- `mmap.Map.openWindow(io, path, .{ .offset, .len, .writable })` maps a
+  page-aligned subrange; `len == 0` means "to end of file".
+  `Map.resize(new_len)` is limited to writable maps covering the whole file.
+  `Map.advise(Advice)` maps to Linux `madvise`; other platforms return
+  `error.Unsupported`.
 
 ## Limitations / deferred
 
@@ -134,12 +193,29 @@ and `.follow`. Followed directory cycles are cut by canonical path.
   not a transactional journal.
 - `copyTree` uses path-based atomic file replacement and is not crash-atomic
   for an entire tree. The destination's parent directory must already exist.
-- Glob matching is byte-oriented, not Unicode-codepoint-oriented.
-- `mmap` fixes the mapping length at open time; growing the file later
-  requires a new mapping.
+- Glob matching is byte-oriented, not Unicode-codepoint-oriented. Brace
+  alternatives are bounded to 8 nesting levels and 32 pattern segments;
+  deeper braces are literal.
+- `isSubpath` is lexical and bounded to 256 components (larger inputs report
+  not-contained). It does not resolve symlinks.
+- `withExtension` is POSIX-first. Windows drive/UNC prefixes are handled by
+  `isAbsolute`/`normalize`, but full Windows path semantics are not emulated
+  on POSIX hosts.
+- `mmap` window mappings have a fixed length; only whole-file writable maps
+  support `resize`. If the remap inside `resize` fails, the old mapping has
+  already been released and the map is left empty. `advise` is Linux-only.
+- `mmap` does not grow files implicitly; zero-length files map as an empty
+  slice.
+- `watch` debouncing is leading-edge: the first event for a path is delivered
+  and later events for the same path inside the window are dropped, including
+  a different kind for the same path. Overflow markers bypass filters.
+- `copy` preserves timestamps for regular files and directories, not
+  symlinks. Hard-link attempts fall back to copying on any link error.
+- `atomic.fallback_copy` is a last-resort path; because the temporary file is
+  already in the target directory, a genuine `error.CrossDevice` should not
+  normally occur. It exists for callers/tests that observe that error.
 - `walk.collect` sorts in memory; very large trees require proportional
   memory.
-- `mmap` does not grow files; zero-length files map as an empty slice.
 - No `io_uring` specialization; all I/O goes through `std.Io`.
 
 ## Validation
@@ -151,5 +227,5 @@ zig build test-watch          # focused watcher tests
 zig build test-path           # any module: test-atomic, test-glob, ...
 ```
 
-Current suite: 53 unit tests + 3 integration tests (56 total) in both Debug
+Current suite: 78 unit tests + 5 integration tests (83 total) in both Debug
 and ReleaseSafe.

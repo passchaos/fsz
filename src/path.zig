@@ -264,6 +264,144 @@ pub fn relative(alloc: Allocator, from: []const u8, to: []const u8) RelativeErro
     return out.toOwnedSlice(alloc);
 }
 
+/// Lexically resolves `p` against `base`: joins the two and normalizes the
+/// result. If `p` is absolute it wins and `base` is ignored.
+///
+/// This never touches the filesystem and does not resolve symlinks. On POSIX,
+/// Windows-style paths such as `C:\x` are ordinary relative components; on
+/// Windows, drive and UNC prefixes are recognized by `isAbsolute`/`normalize`.
+pub fn resolve(alloc: Allocator, base: []const u8, p: []const u8) Allocator.Error![]u8 {
+    if (isAbsolute(p)) return normalize(alloc, p);
+    if (base.len == 0) return normalize(alloc, p);
+    return join(alloc, &.{ base, p });
+}
+
+/// Maximum number of components considered by `isSubpath`. Paths that exceed
+/// this bound are reported as not contained.
+pub const max_subpath_components: usize = 256;
+
+const Component = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Collects normalized components of `p` (without the root prefix). Returns
+/// `null` when the component count exceeds `max_subpath_components`.
+fn collectComponents(
+    p: []const u8,
+    root: Root,
+    out: *[max_subpath_components]Component,
+) ?usize {
+    var len: usize = 0;
+    var it: ComponentIter = .{ .p = p[root.len..], .i = 0 };
+    while (it.next()) |comp| {
+        if (std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) {
+            if (len > 0) {
+                const last = out[len - 1];
+                const last_comp = p[last.start..last.end];
+                if (!std.mem.eql(u8, last_comp, "..")) {
+                    len -= 1;
+                    continue;
+                }
+            }
+            if (root.absolute) continue;
+            if (len == max_subpath_components) return null;
+            out[len] = .{
+                .start = @intFromPtr(comp.ptr) - @intFromPtr(p.ptr),
+                .end = @intFromPtr(comp.ptr) - @intFromPtr(p.ptr) + comp.len,
+            };
+            len += 1;
+            continue;
+        }
+        if (len == max_subpath_components) return null;
+        out[len] = .{
+            .start = @intFromPtr(comp.ptr) - @intFromPtr(p.ptr),
+            .end = @intFromPtr(comp.ptr) - @intFromPtr(p.ptr) + comp.len,
+        };
+        len += 1;
+    }
+    return len;
+}
+
+/// True when normalized `child` is strictly inside normalized `parent`.
+///
+/// Containment is lexical, not filesystem-based: symlinks are not resolved.
+/// `..` components are resolved before comparing, so `a/../b` is not inside
+/// `a`, and a child that climbs above its parent is rejected. Equal paths
+/// (after normalization) return `false` because this is strict containment.
+/// A relative/absolute mismatch, a Windows drive mismatch, or a path with more
+/// than `max_subpath_components` components also returns `false`.
+pub fn isSubpath(parent: []const u8, child: []const u8) bool {
+    const parent_root = rootOf(parent);
+    const child_root = rootOf(child);
+    if (parent_root.absolute != child_root.absolute) return false;
+
+    if (builtin.os.tag == .windows) {
+        const pd = driveOf(parent);
+        const cd = driveOf(child);
+        if (pd.len != cd.len or !std.ascii.eqlIgnoreCase(pd, cd)) return false;
+        if (parent_root.absolute and !std.ascii.eqlIgnoreCase(
+            parent[0..parent_root.len],
+            child[0..child_root.len],
+        )) return false;
+    }
+
+    var parent_comps: [max_subpath_components]Component = undefined;
+    var child_comps: [max_subpath_components]Component = undefined;
+    const parent_len = collectComponents(parent, parent_root, &parent_comps) orelse return false;
+    const child_len = collectComponents(child, child_root, &child_comps) orelse return false;
+
+    if (child_len <= parent_len) return false;
+
+    for (parent_comps[0..parent_len], child_comps[0..parent_len]) |pc, cc| {
+        const a = parent[pc.start..pc.end];
+        const b = child[cc.start..cc.end];
+        const equal = if (builtin.os.tag == .windows)
+            std.ascii.eqlIgnoreCase(a, b)
+        else
+            std.mem.eql(u8, a, b);
+        if (!equal) return false;
+    }
+    return true;
+}
+
+/// Replaces the final extension of `p` with `ext`, or appends it when the
+/// basename has no extension.
+///
+/// `ext` may include the leading dot or not (`"md"` and `".md"` both produce
+/// `"a.md"`). An empty `ext` removes the existing extension. Leading-dot
+/// basenames such as `.bashrc` have no extension and gain one when `ext` is
+/// non-empty. Trailing separators are dropped. Returns `p` unchanged when it
+/// has no basename (for example `"/"`).
+pub fn withExtension(alloc: Allocator, p: []const u8, ext: []const u8) Allocator.Error![]u8 {
+    const base = basename(p);
+    if (base.len == 0) return alloc.dupe(u8, p);
+
+    var end = p.len;
+    while (end > 0 and isSep(p[end - 1])) end -= 1;
+    var start = end;
+    while (start > 0 and !isSep(p[start - 1])) start -= 1;
+    // The prefix retains any directory portion (including separators);
+    // trailing separators are dropped.
+    const prefix = p[0..start];
+    const new_stem = stem(p);
+    const add_dot = ext.len > 0 and ext[0] != '.';
+    const out_len = prefix.len + new_stem.len + ext.len + @intFromBool(add_dot);
+
+    const out = try alloc.alloc(u8, out_len);
+    @memcpy(out[0..prefix.len], prefix);
+    var i = prefix.len;
+    @memcpy(out[i .. i + new_stem.len], new_stem);
+    i += new_stem.len;
+    if (add_dot) {
+        out[i] = '.';
+        i += 1;
+    }
+    @memcpy(out[i..], ext);
+    return out;
+}
+
 pub const SanitizeError = Allocator.Error || error{
     EmptyPath,
     AbsolutePath,
@@ -294,113 +432,6 @@ pub fn sanitizeRelative(alloc: Allocator, p: []const u8) SanitizeError![]u8 {
     return norm;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-const testing = std.testing;
-
-test "normalize basic" {
-    const a = testing.allocator;
-    const cases = [_][2][]const u8{
-        .{ "", "." },
-        .{ ".", "." },
-        .{ "a/b", "a/b" },
-        .{ "a//b///c", "a/b/c" },
-        .{ "a/./b", "a/b" },
-        .{ "a/b/..", "a" },
-        .{ "a/../../b", "../b" },
-        .{ "../a", "../a" },
-        .{ "/a/b/../c", "/a/c" },
-        .{ "/..", "/" },
-        .{ "/", "/" },
-        .{ "///a", "/a" },
-        .{ "a/", "a" },
-    };
-    for (cases) |c| {
-        const got = try normalize(a, c[0]);
-        defer a.free(got);
-        try testing.expectEqualStrings(c[1], got);
-    }
-}
-
-test "normalize absolute stays above root" {
-    const got = try normalize(testing.allocator, "/../../x");
-    defer testing.allocator.free(got);
-    try testing.expectEqualStrings("/x", got);
-}
-
-test "join" {
-    const a = testing.allocator;
-    const got = try join(a, &.{ "a", "b", "c" });
-    defer a.free(got);
-    try testing.expectEqualStrings("a/b/c", got);
-
-    const got2 = try join(a, &.{ "", "a", "", "b/" });
-    defer a.free(got2);
-    try testing.expectEqualStrings("a/b", got2);
-
-    const got3 = try join(a, &.{});
-    defer a.free(got3);
-    try testing.expectEqualStrings(".", got3);
-}
-
-test "isAbsolute" {
-    try testing.expect(isAbsolute("/a"));
-    try testing.expect(isAbsolute("/"));
-    try testing.expect(!isAbsolute("a/b"));
-    try testing.expect(!isAbsolute(""));
-}
-
-test "basename dirname extension stem" {
-    try testing.expectEqualStrings("", basename(""));
-    try testing.expectEqualStrings("", basename("/"));
-    try testing.expectEqualStrings("b", basename("/a/b"));
-    try testing.expectEqualStrings("b", basename("/a/b///"));
-    try testing.expectEqualStrings(".", dirname("a"));
-    try testing.expectEqualStrings("a", dirname("a/b"));
-    try testing.expectEqualStrings("/", dirname("/a"));
-    try testing.expectEqualStrings("/", dirname("/"));
-    try testing.expectEqualStrings(".", dirname(""));
-    try testing.expectEqualStrings(".gz", extension("a.tar.gz"));
-    try testing.expectEqualStrings("", extension(".bashrc"));
-    try testing.expectEqualStrings("", extension("a"));
-    try testing.expectEqualStrings(".", extension("a."));
-    try testing.expectEqualStrings("a.tar", stem("a.tar.gz"));
-    try testing.expectEqualStrings(".bashrc", stem(".bashrc"));
-    try testing.expectEqualStrings("a", stem("a."));
-}
-
-test "relative" {
-    const a = testing.allocator;
-    const cases = [_][3][]const u8{
-        .{ "/a/b", "/a/b", "." },
-        .{ "/a/b", "/a/c", "../c" },
-        .{ "/a/b/c", "/a", "../.." },
-        .{ "/a", "/a/b/c", "b/c" },
-        .{ "a/b", "a/b/c", "c" },
-        .{ ".", "a/b", "a/b" },
-        .{ "a/b", ".", "../.." },
-    };
-    for (cases) |c| {
-        const got = try relative(a, c[0], c[1]);
-        defer a.free(got);
-        try testing.expectEqualStrings(c[2], got);
-    }
-    try testing.expectError(error.DifferentRoots, relative(a, "/a", "b"));
-    try testing.expectError(error.DifferentRoots, relative(a, "a", "/b"));
-}
-
-test "sanitizeRelative" {
-    const a = testing.allocator;
-    const ok = try sanitizeRelative(a, "a/./b/../c");
-    defer a.free(ok);
-    try testing.expectEqualStrings("a/c", ok);
-
-    try testing.expectError(error.AbsolutePath, sanitizeRelative(a, "/etc/passwd"));
-    try testing.expectError(error.PathEscape, sanitizeRelative(a, "../x"));
-    try testing.expectError(error.PathEscape, sanitizeRelative(a, "a/../../x"));
-    try testing.expectError(error.InvalidPath, sanitizeRelative(a, "a\x00b"));
-    try testing.expectError(error.EmptyPath, sanitizeRelative(a, ""));
-    try testing.expectError(error.EmptyPath, sanitizeRelative(a, "."));
+test {
+    _ = @import("path_test.zig");
 }

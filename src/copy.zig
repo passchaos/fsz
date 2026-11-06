@@ -17,12 +17,26 @@ pub const SymlinkPolicy = enum {
     follow,
 };
 
+pub const HardlinkPolicy = enum {
+    /// Copy file contents (default).
+    copy,
+    /// Try `link(2)`/`CreateHardLink` and fall back to copying when the
+    /// platform or filesystem rejects hard links.
+    link,
+};
+
 pub const CopyOptions = struct {
     /// Replace existing destination files/symlinks. Existing directories are
     /// merged regardless.
     overwrite: bool = false,
     /// Copy source permission bits.
     preserve_mode: bool = true,
+    /// Copy the source modification time onto copied files and directories.
+    /// Hard-linked files share the source inode and therefore already carry
+    /// the source timestamps. Symlink timestamps are not preserved.
+    preserve_times: bool = false,
+    /// Hard-link regular files instead of copying their bytes when possible.
+    hardlinks: HardlinkPolicy = .copy,
     symlinks: SymlinkPolicy = .copy,
     /// Recursion guard for followed symlinks.
     max_depth: usize = 256,
@@ -34,6 +48,11 @@ pub const CopyStats = struct {
     symlinks: usize = 0,
     skipped: usize = 0,
     bytes: u64 = 0,
+    /// Files successfully created as hard links.
+    hardlinks: usize = 0,
+    /// Files for which `.hardlinks = .link` was requested but the platform or
+    /// filesystem rejected the link, so their bytes were copied instead.
+    hardlink_fallbacks: usize = 0,
 };
 
 pub const RemoveOptions = struct {
@@ -163,6 +182,9 @@ fn copyDir(
     if (ctx.options.preserve_mode) {
         try dst_parent.setFilePermissions(ctx.io, dst_name, src_stat.permissions, .{});
     }
+    if (ctx.options.preserve_times) {
+        try setFileTimes(ctx, dst_parent, dst_name, src_stat.mtime);
+    }
 }
 
 fn copyFile(
@@ -173,12 +195,59 @@ fn copyFile(
     dst_name: []const u8,
     src_stat: Io.File.Stat,
 ) !void {
+    if (ctx.options.hardlinks == .link) {
+        try prepareHardlinkDestination(ctx, dst_parent, dst_name);
+        if (src_parent.hardLink(src_name, dst_parent, dst_name, ctx.io, .{
+            .follow_symlinks = true,
+        })) {
+            ctx.stats.files += 1;
+            ctx.stats.hardlinks += 1;
+            ctx.stats.bytes += src_stat.size;
+            return;
+        } else |_| {
+            ctx.stats.hardlink_fallbacks += 1;
+        }
+    }
+
     try src_parent.copyFile(src_name, dst_parent, dst_name, ctx.io, .{
         .permissions = if (ctx.options.preserve_mode) null else .default_file,
         .replace = ctx.options.overwrite,
     });
+    if (ctx.options.preserve_times) {
+        try setFileTimes(ctx, dst_parent, dst_name, src_stat.mtime);
+    }
     ctx.stats.files += 1;
     ctx.stats.bytes += src_stat.size;
+}
+
+/// Hard links do not replace existing paths. Mirror `copyFile`'s overwrite
+/// policy before attempting the link so a fallback copy has the same result.
+fn prepareHardlinkDestination(
+    ctx: *Context,
+    dst_parent: Io.Dir,
+    dst_name: []const u8,
+) !void {
+    const existing = dst_parent.statFile(ctx.io, dst_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (existing.kind == .directory) return error.PathAlreadyExists;
+    if (!ctx.options.overwrite) return error.PathAlreadyExists;
+    try dst_parent.deleteFile(ctx.io, dst_name);
+}
+
+/// Sets the modification time through an open handle. A read-only handle is
+/// sufficient for `futimens` when the caller owns the file, and it also works
+/// for copied files whose source mode has no write bits.
+fn setFileTimes(ctx: *Context, parent: Io.Dir, name: []const u8, mtime: Io.Timestamp) !void {
+    var file = try parent.openFile(ctx.io, name, .{
+        .mode = .read_only,
+        .allow_directory = true,
+    });
+    defer file.close(ctx.io);
+    try file.setTimestamps(ctx.io, .{
+        .modify_timestamp = .{ .new = mtime },
+    });
 }
 
 fn copySymlink(
@@ -320,6 +389,68 @@ test "symlink skip and follow" {
     const in_linkdir = try tmp.dir.readFileAlloc(io, "follow/linkdir/b.bin", testing.allocator, .limited(64));
     defer testing.allocator.free(in_linkdir);
     try testing.expectEqualStrings("bravo!", in_linkdir);
+}
+
+test "preserve times for files and directories" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try buildSource(tmp.dir, io);
+
+    const stamp: Io.Timestamp = .{ .nanoseconds = 1_600_000_000_123_456_789 };
+    {
+        var f = try tmp.dir.openFile(io, "src/a.txt", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    }
+    {
+        var d = try tmp.dir.openDir(io, "src/sub", .{});
+        defer d.close(io);
+        var f = try d.openFile(io, ".", .{ .mode = .read_only, .allow_directory = true });
+        defer f.close(io);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = stamp } });
+    }
+
+    const src_file = try tmp.dir.statFile(io, "src/a.txt", .{});
+    const src_dir = try tmp.dir.statFile(io, "src/sub", .{});
+    const stats = try copyTree(testing.allocator, io, tmp.dir, "src", tmp.dir, "dst", .{
+        .preserve_times = true,
+    });
+    try testing.expectEqual(@as(usize, 2), stats.files);
+
+    const dst_file = try tmp.dir.statFile(io, "dst/a.txt", .{});
+    const dst_dir = try tmp.dir.statFile(io, "dst/sub", .{});
+    try testing.expectEqual(src_file.mtime.nanoseconds, dst_file.mtime.nanoseconds);
+    try testing.expectEqual(src_dir.mtime.nanoseconds, dst_dir.mtime.nanoseconds);
+}
+
+test "hardlink policy links files or falls back" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try buildSource(tmp.dir, io);
+
+    const stats = try copyTree(testing.allocator, io, tmp.dir, "src", tmp.dir, "dst", .{
+        .hardlinks = .link,
+    });
+    try testing.expectEqual(@as(usize, 2), stats.files);
+    try testing.expectEqual(@as(usize, 2), stats.symlinks);
+
+    const a = try tmp.dir.readFileAlloc(io, "dst/a.txt", testing.allocator, .limited(64));
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("alpha", a);
+
+    if (stats.hardlink_fallbacks != 0) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 2), stats.hardlinks);
+    try testing.expectEqual(@as(usize, 0), stats.hardlink_fallbacks);
+
+    const src_st = try tmp.dir.statFile(io, "src/a.txt", .{});
+    const dst_st = try tmp.dir.statFile(io, "dst/a.txt", .{});
+    try testing.expectEqual(src_st.inode, dst_st.inode);
+
+    const src_bin = try tmp.dir.statFile(io, "src/sub/b.bin", .{});
+    const dst_bin = try tmp.dir.statFile(io, "dst/sub/b.bin", .{});
+    try testing.expectEqual(src_bin.inode, dst_bin.inode);
 }
 
 test "copy single file and remove tree" {
