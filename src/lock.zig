@@ -1,14 +1,29 @@
-//! Advisory whole-file locks using Linux open-file-description (OFD) fcntl
-//! locks.
+//! Advisory whole-file locks.
 //!
-//! On non-Linux platforms `acquire` returns `error.Unsupported`. Lock files
-//! are created if they do not exist, but their contents are never truncated.
+//! Backends:
+//! - Linux: open-file-description `F_OFD_SETLK`/`F_OFD_SETLKW` fcntl locks.
+//! - macOS/BSD: `flock` with `LOCK_SH`/`LOCK_EX`/`LOCK_NB`.
+//! - Windows: `LockFileEx`/`UnlockFileEx`.
+//! - Other platforms: `error.Unsupported`.
+//!
+//! Runtime status: the Linux backend is runtime-tested on this host. The
+//! macOS/BSD and Windows backends are compile-verified only and are not
+//! claimed to be runtime-correct.
+//!
+//! Lock files are created if they do not exist, but their contents are never
+//! truncated. `release` is idempotent on every backend.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
 const Io = std.Io;
 const path = @import("path.zig");
+
+const backend = switch (builtin.os.tag) {
+    .linux => @import("lock/linux.zig"),
+    .windows => @import("lock/windows.zig"),
+    .macos, .freebsd, .netbsd, .openbsd, .dragonfly => @import("lock/flock.zig"),
+    else => @import("lock/unsupported.zig"),
+};
 
 pub const Mode = enum { exclusive, shared };
 pub const Wait = enum {
@@ -35,15 +50,15 @@ pub const FileLock = struct {
     /// With `.try`, `error.WouldBlock` is returned when the lock is
     /// unavailable. With `.blocking`, the call waits until it can be acquired.
     pub fn acquire(io: Io, file_path: []const u8, mode: Mode, wait: Wait) !FileLock {
-        if (comptime builtin.os.tag != .linux) return error.Unsupported;
+        if (comptime !backend.supported) return error.Unsupported;
         return switch (wait) {
-            .blocking => acquireLinux(io, file_path, mode, true),
-            .@"try" => acquireLinux(io, file_path, mode, false),
+            .blocking => acquireImpl(io, file_path, mode, true, 0),
+            .@"try" => acquireImpl(io, file_path, mode, false, 0),
             .timeout => error.TimeoutNotSpecified,
         };
     }
 
-    /// Acquires a lock, polling a non-blocking OFD lock until `timeout_ns`
+    /// Acquires a lock, polling a non-blocking attempt until `timeout_ns`
     /// elapses. Returns `error.WouldBlock` when the deadline expires.
     ///
     /// `timeout_ns == 0` performs a single non-blocking attempt.
@@ -54,52 +69,14 @@ pub const FileLock = struct {
         mode: Mode,
         timeout_ns: u64,
     ) !FileLock {
-        if (comptime builtin.os.tag != .linux) return error.Unsupported;
-        var file = try openLockFile(io, file_path);
-        errdefer file.close(io);
-
-        var flock: linux.Flock = std.mem.zeroes(linux.Flock);
-        flock.type = lockType(mode);
-        flock.whence = linux.SEEK.SET;
-
-        const start = nowNs(io);
-        const deadline: ?i96 = if (timeout_ns == std.math.maxInt(u64))
-            null
-        else
-            start + @as(i96, @intCast(timeout_ns));
-
-        while (true) {
-            const rc = linux.fcntl(file.handle, linux.F.OFD_SETLK, @intFromPtr(&flock));
-            switch (linux.errno(rc)) {
-                .SUCCESS => return .{ .io = io, .file = file, .held = true },
-                .INTR => continue,
-                .AGAIN, .ACCES => {
-                    const now = nowNs(io);
-                    var sleep_ns: u64 = timeout_poll_interval_ns;
-                    if (deadline) |d| {
-                        if (now >= d) return error.WouldBlock;
-                        const remaining: u64 = @intCast(d - now);
-                        if (remaining < sleep_ns) sleep_ns = remaining;
-                    }
-                    try Io.sleep(io, .{ .nanoseconds = sleep_ns }, .awake);
-                },
-                .DEADLK => return error.Deadlock,
-                .NOLCK, .NOMEM => return error.SystemResources,
-                .INVAL, .NOSYS, .OPNOTSUPP => return error.Unsupported,
-                else => return error.Unexpected,
-            }
-        }
+        if (comptime !backend.supported) return error.Unsupported;
+        return acquireImpl(io, file_path, mode, false, timeout_ns);
     }
 
     /// Releases the lock and closes the descriptor. Idempotent.
     pub fn release(self: *FileLock) void {
         if (!self.held) return;
-        if (comptime builtin.os.tag == .linux) {
-            var flock: linux.Flock = std.mem.zeroes(linux.Flock);
-            flock.type = linux.F.UNLCK;
-            flock.whence = linux.SEEK.SET;
-            _ = linux.fcntl(self.file.handle, linux.F.OFD_SETLK, @intFromPtr(&flock));
-        }
+        backend.unlock(self.file);
         self.file.close(self.io);
         self.held = false;
     }
@@ -110,32 +87,39 @@ pub const FileLock = struct {
     }
 };
 
-fn lockType(mode: Mode) i16 {
-    return switch (mode) {
-        .exclusive => linux.F.WRLCK,
-        .shared => linux.F.RDLCK,
-    };
-}
-
-fn acquireLinux(io: Io, file_path: []const u8, mode: Mode, blocking: bool) !FileLock {
+fn acquireImpl(
+    io: Io,
+    file_path: []const u8,
+    mode: Mode,
+    blocking: bool,
+    timeout_ns: u64,
+) !FileLock {
     var file = try openLockFile(io, file_path);
     errdefer file.close(io);
 
-    var flock: linux.Flock = std.mem.zeroes(linux.Flock);
-    flock.type = lockType(mode);
-    flock.whence = linux.SEEK.SET;
-    const cmd: i32 = if (blocking) linux.F.OFD_SETLKW else linux.F.OFD_SETLK;
+    const exclusive = mode == .exclusive;
+    if (blocking) {
+        try backend.blockingLock(file, exclusive);
+    } else if (timeout_ns == 0) {
+        // `.try` and `acquireTimeout(..., 0)` are exactly one attempt.
+        if (!try backend.tryLock(file, exclusive)) return error.WouldBlock;
+    } else {
+        const start = nowNs(io);
+        const deadline: ?i96 = if (timeout_ns == std.math.maxInt(u64))
+            null
+        else
+            start + @as(i96, @intCast(timeout_ns));
 
-    while (true) {
-        const rc = linux.fcntl(file.handle, cmd, @intFromPtr(&flock));
-        switch (linux.errno(rc)) {
-            .SUCCESS => break,
-            .INTR => continue,
-            .AGAIN, .ACCES => return error.WouldBlock,
-            .DEADLK => return error.Deadlock,
-            .NOLCK, .NOMEM => return error.SystemResources,
-            .INVAL, .NOSYS, .OPNOTSUPP => return error.Unsupported,
-            else => return error.Unexpected,
+        while (true) {
+            if (try backend.tryLock(file, exclusive)) break;
+            const now = nowNs(io);
+            var sleep_ns: u64 = timeout_poll_interval_ns;
+            if (deadline) |d| {
+                if (now >= d) return error.WouldBlock;
+                const remaining: u64 = @intCast(d - now);
+                if (remaining < sleep_ns) sleep_ns = remaining;
+            }
+            try Io.sleep(io, .{ .nanoseconds = sleep_ns }, .awake);
         }
     }
 

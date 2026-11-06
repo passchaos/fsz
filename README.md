@@ -6,7 +6,9 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 - Zig **0.16.0**
 - Standard library only, no external dependencies
 - Explicit `std.Io` passed by the caller (`std.Io.Dir`, `std.Io.File`)
-- Linux-first for OS features; portable fallbacks where practical
+- Native OS backends where available, portable fallbacks elsewhere
+- Runtime verification is Linux-only; macOS/BSD and Windows backends are
+  compile-verified and are not claimed to be runtime-tested
 
 ## Implemented scope
 
@@ -19,9 +21,26 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | `walk` | Sorted recursive collection with depth/follow/include/extension/hidden filters and metadata |
 | `durable` | `syncFile`, `syncDir`, `syncPath` |
 | `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `resize` (grow/shrink), `advise`, `deinit` |
-| `lock` | Whole-file Linux OFD/fcntl locks, exclusive/shared, blocking/try/timeout |
-| `watch` | Linux inotify recursive watches + polling fallback, bounded/coalescing queue, debounce/kind/suffix filters, overflow marker, `rescan` |
+| `lock` | Whole-file Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout |
+| `watch` | Linux inotify, macOS/BSD kqueue, Windows `ReadDirectoryChangesW`, and portable polling; bounded/coalescing queue, debounce/kind/suffix filters, overflow marker, `rescan` |
 | `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux xattrs; recursive remove |
+
+## Backend matrix
+
+| Platform | `watch` backend | `lock` backend | Runtime status |
+| --- | --- | --- | --- |
+| Linux | inotify (`Backend.inotify`) | OFD `F_OFD_SETLK`/`F_OFD_SETLKW` | Runtime-tested on this host |
+| macOS | kqueue `EVFILT_VNODE` (`Backend.kqueue`) | `flock` | Compile-verified only |
+| FreeBSD / NetBSD / OpenBSD / DragonFlyBSD | kqueue `EVFILT_VNODE` (`Backend.kqueue`) | `flock` | Compile-verified only |
+| Windows | `ReadDirectoryChangesW` (`Backend.windows`) | `LockFileEx`/`UnlockFileEx` | Compile-verified only |
+| Other | polling (`Backend.poll`) | `error.Unsupported` | Not applicable |
+
+`Backend.auto` selects inotify on Linux, kqueue on macOS/BSD,
+`ReadDirectoryChangesW` on Windows, and polling everywhere else. The polling
+watcher remains available on every platform via `Backend.poll`, and `.auto`
+falls back to it when the native backend cannot be initialized. The native
+backends are only selected on their own targets; requesting a foreign backend
+returns `error.Unsupported`.
 
 ## Usage
 
@@ -99,9 +118,10 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
 - Events own their `path`/`old_path`; free with `Event.deinit(alloc)`.
 - The queue is bounded (`max_queue`); dropped events produce one synthetic
   `kind = .overflow` event with `overflow = true` and an empty path.
-- `IN_Q_OVERFLOW` from inotify and polling scan failures also emit
-  `kind = .overflow`. Call `watcher.rescan()` to synthesize created/deleted
-  events for changes since the last known snapshot.
+- `IN_Q_OVERFLOW` from inotify, lost kqueue/`ReadDirectoryChangesW` tracking,
+  and polling scan failures also emit `kind = .overflow`. Call
+  `watcher.rescan()` to synthesize created/deleted events for changes since
+  the last known snapshot.
 - `rescan()` is a bounded recovery aid, not a journal. It reports created and
   deleted paths (renames appear as delete + create) and is limited by
   `rescan_max_entries` (default 65536); exceeding the limit emits another
@@ -117,12 +137,31 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
 - `extensions` filters by path suffix (`std.mem.endsWith`). An empty slice
   means all paths. The slice is borrowed. Overflow markers bypass both kind and
   suffix filtering so they are not lost.
-- On Linux `.auto` uses inotify. Other platforms, or when inotify setup fails,
-  fall back to polling.
+- `.auto` uses inotify on Linux, kqueue on macOS/BSD, and
+  `ReadDirectoryChangesW` on Windows. If the native backend cannot be
+  initialized, `.auto` falls back to polling. `Backend.poll` forces polling on
+  every platform; `Backend.inotify`, `.kqueue`, and `.windows` return
+  `error.Unsupported` on other targets.
 - Inotify watches directories recursively and adds watches for new
-  directories. It does not follow symlinked directories.
+  directories. kqueue watches the root and discovered directories and files
+  with `EVFILT_VNODE` (`NOTE_WRITE|NOTE_DELETE|NOTE_RENAME|NOTE_EXTEND|NOTE_ATTRIB`);
+  directory changes trigger a one-level re-scan that adds/removes watches.
+  Windows opens the directory with `FILE_LIST_DIRECTORY` and uses
+  `ReadDirectoryChangesW` (`FILE_NOTIFY_INFORMATION` added/removed/modified and
+  renamed old+new), with `bWatchSubtree` for recursive watching. None of the
+  native backends follows symlinked directories.
+- kqueue has no rename cookie; renames are reported as delete + create.
+  Windows pairs `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both records are
+  delivered; if the old half is lost the new name degrades to a creation.
+- The kqueue file watches require read permission on regular files (they need
+  an open descriptor); unreadable files are not watched.
+- A Windows watcher with a pending read must not be moved, because the
+  overlapped buffer lives inside the watcher value.
 - Polling compares kind/size/mtime and pairs delete+create by inode as a
   rename heuristic.
+- `rescan()` works for all four backends and emits synthetic created/deleted
+  events from the backend snapshot; native backends also emit an overflow
+  marker when they detect lost tracking.
 
 ### Locking
 
@@ -141,12 +180,19 @@ defer timed.deinit();
 ```
 
 Linux uses open-file-description `F_OFD_SETLK`/`F_OFD_SETLKW` on a whole file.
-Missing lock files are created but never truncated. `@"try"` returns
-`error.WouldBlock` when the lock is held. `acquireTimeout` polls every
-millisecond and returns `error.WouldBlock` at the deadline; a timeout of 0 is a
-single non-blocking attempt. The `.timeout` value of `Wait` is only valid with
-`acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified` for it. On
-non-Linux platforms both return `error.Unsupported`.
+macOS/BSD use `flock` with `LOCK_SH`/`LOCK_EX`/`LOCK_NB`; Windows uses
+`LockFileEx`/`UnlockFileEx` over the whole-file range. Missing lock files are
+created but never truncated. `@"try"` returns `error.WouldBlock` when the lock
+is held. `acquireTimeout` retries every millisecond and returns
+`error.WouldBlock` at the deadline; a timeout of 0 is a single non-blocking
+attempt. The `.timeout` value of `Wait` is only valid with `acquireTimeout`;
+`acquire` returns `error.TimeoutNotSpecified` for it. `release` is idempotent
+on every backend. Platforms without an implementation return
+`error.Unsupported`.
+
+The Linux backend is runtime-tested here. The macOS/BSD `flock` and Windows
+`LockFileEx` backends are compile-verified only; they are not claimed to be
+runtime-correct.
 
 ### Copy and remove
 
@@ -211,8 +257,16 @@ failing the copy; `CopyStats.xattrs` counts attributes written.
 
 - `durable.syncDir` returns `error.Unsupported` on Windows; there is no
   reliable equivalent to POSIX directory fsync.
-- Inotify does not follow symlinked directories and has no cross-platform
-  kqueue/Windows backend yet.
+- The macOS/BSD kqueue and Windows `ReadDirectoryChangesW` watcher backends and
+  the macOS/BSD `flock` and Windows `LockFileEx` lock backends are
+  compile-verified only on this Linux host. Runtime correctness on those
+  platforms is not claimed.
+- Native watchers do not follow symlinked directories. kqueue file watches
+  require read permission on regular files, and kqueue reports renames as
+  delete + create because it has no rename cookie.
+- Windows watcher rename pairing depends on receiving both halves in order; a
+  lost old half degrades to a creation. A watcher with a pending overlapped
+  read must not be moved.
 - Rename pairing in the polling backend is an inode heuristic; filesystems
   that report inode 0 or reuse inodes can misclassify.
 - `watch` canonicalizes the watched path with `realpath`; events are reported
@@ -258,10 +312,14 @@ zig build test
 zig build test -Doptimize=ReleaseSafe
 zig build test -Doptimize=ReleaseFast
 zig build test-watch          # focused watcher tests
+zig build test-lock           # focused lock tests
 zig build test-path           # any module: test-atomic, test-glob, ...
+zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 ```
 
-Current suite: 92 unit tests + 6 integration tests (98 total) in Debug,
-ReleaseSafe, and ReleaseFast. Windows and macOS compile-check with
-`zig test src/root.zig -target ... -fno-emit-bin`; runtime tests are Linux-first
-and skip unsupported backends.
+Current suite: 98 unit tests + 6 integration tests (104 total) in Debug,
+ReleaseSafe, and ReleaseFast. `zig build check-cross` compiles the library,
+unit tests, and integration tests for `aarch64-macos`, `x86_64-windows-gnu`,
+and `x86_64-linux-gnu` without executing them. Runtime tests are Linux-first:
+the inotify and OFD lock backends are exercised here, while kqueue,
+`ReadDirectoryChangesW`, `flock`, and `LockFileEx` are compile-verified only.

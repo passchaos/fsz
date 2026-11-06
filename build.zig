@@ -75,4 +75,53 @@ pub fn build(b: *std.Build) void {
     const integration_step = b.step("test-integration", "Run package integration tests");
     integration_step.dependOn(&run_integration_tests.step);
     test_step.dependOn(&run_integration_tests.step);
+
+    // Compile-only cross checks. `emit_object` performs semantic analysis and
+    // code generation for the target without linking or executing anything,
+    // matching the intent of `zig test ... -fno-emit-bin`.
+    const check_cross = b.step(
+        "check-cross",
+        "Compile library and integration tests for cross targets without running",
+    );
+    const cross_triples = [_][]const u8{
+        "aarch64-macos",
+        "x86_64-windows-gnu",
+        "x86_64-linux-gnu",
+    };
+    inline for (cross_triples) |triple| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid cross target");
+        const cross_target = b.resolveTargetQuery(query);
+
+        const cross_fsz = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = cross_target,
+            .optimize = optimize,
+        });
+        const cross_lib = b.addLibrary(.{
+            .name = "fsz-cross-" ++ triple,
+            .root_module = cross_fsz,
+            .linkage = .static,
+        });
+        check_cross.dependOn(&cross_lib.step);
+
+        const cross_unit_tests = b.addTest(.{
+            .name = "fsz-cross-unit-" ++ triple,
+            .root_module = cross_fsz,
+            .emit_object = true,
+        });
+        check_cross.dependOn(&cross_unit_tests.step);
+
+        const cross_integration = b.createModule(.{
+            .root_source_file = b.path("test/integration.zig"),
+            .target = cross_target,
+            .optimize = optimize,
+        });
+        cross_integration.addImport("fsz", cross_fsz);
+        const cross_integration_tests = b.addTest(.{
+            .name = "fsz-cross-integration-" ++ triple,
+            .root_module = cross_integration,
+            .emit_object = true,
+        });
+        check_cross.dependOn(&cross_integration_tests.step);
+    }
 }

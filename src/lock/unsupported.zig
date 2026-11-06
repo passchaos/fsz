@@ -1,0 +1,22 @@
+//! Explicit degradation for platforms without a native lock implementation.
+
+const std = @import("std");
+const Io = std.Io;
+
+pub const supported = false;
+
+pub fn tryLock(file: Io.File, exclusive: bool) !bool {
+    _ = file;
+    _ = exclusive;
+    return error.Unsupported;
+}
+
+pub fn blockingLock(file: Io.File, exclusive: bool) !void {
+    _ = file;
+    _ = exclusive;
+    return error.Unsupported;
+}
+
+pub fn unlock(file: Io.File) void {
+    _ = file;
+}

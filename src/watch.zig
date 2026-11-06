@@ -1,5 +1,9 @@
-//! Filesystem watching with a Linux inotify backend and a portable polling
-//! fallback.
+//! Filesystem watching with native inotify (Linux), kqueue (macOS/BSD) and
+//! ReadDirectoryChangesW (Windows) backends plus a portable polling fallback.
+//!
+//! Runtime verification: the native Linux inotify backend is tested on this
+//! host. The kqueue and Windows backends are compile-verified only here and
+//! must not be described as runtime-tested.
 //!
 //! ```zig
 //! var w = try watch.Watcher.init(alloc, io, "src", .{});
@@ -21,10 +25,23 @@ const Allocator = std.mem.Allocator;
 
 pub const event = @import("watch/event.zig");
 pub const filter = @import("watch/filter.zig");
+pub const mapping = @import("watch/mapping.zig");
 pub const inotify = if (builtin.os.tag == .linux)
     @import("watch/inotify.zig")
 else
     @import("watch/inotify_unsupported.zig");
+const kqueue_supported = switch (builtin.os.tag) {
+    .macos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
+    else => false,
+};
+pub const kqueue = switch (builtin.os.tag) {
+    .macos, .freebsd, .netbsd, .openbsd, .dragonfly => @import("watch/kqueue.zig"),
+    else => @import("watch/kqueue_unsupported.zig"),
+};
+pub const windows = switch (builtin.os.tag) {
+    .windows => @import("watch/windows.zig"),
+    else => @import("watch/windows_unsupported.zig"),
+};
 pub const poll = @import("watch/poll.zig");
 
 pub const Event = event.Event;
@@ -32,21 +49,28 @@ pub const EventKind = event.Kind;
 pub const KindFilter = filter.KindFilter;
 
 pub const Backend = enum {
-    /// Use inotify on Linux, falling back to polling when it is unavailable.
+    /// Use the native backend on Linux/macOS/BSD/Windows, falling back to
+    /// polling when it is unavailable.
     auto,
     /// Require the Linux inotify backend; returns `error.Unsupported`
     /// elsewhere.
     inotify,
+    /// Require the macOS/BSD kqueue backend; returns `error.Unsupported`
+    /// elsewhere.
+    kqueue,
+    /// Require the Windows ReadDirectoryChangesW backend; returns
+    /// `error.Unsupported` elsewhere.
+    windows,
     /// Always use the polling backend.
     poll,
 };
 
 pub const Options = struct {
-    /// Watch subdirectories recursively (inotify) or scan recursively
+    /// Watch subdirectories recursively (native backends) or scan recursively
     /// (polling).
     recursive: bool = true,
-    /// Follow symlinked directories when polling. The inotify backend does
-    /// not follow symlinks.
+    /// Follow symlinked directories when polling. Native backends do not
+    /// follow symlinked directories.
     follow_symlinks: bool = false,
     /// Maximum number of events buffered before an overflow marker is
     /// emitted.
@@ -63,7 +87,7 @@ pub const Options = struct {
     /// empty slice means all paths. The slice is borrowed and must outlive
     /// the watcher.
     extensions: []const []const u8 = &.{},
-    /// Polling scan interval. Ignored by inotify.
+    /// Polling scan interval. Ignored by the native backends.
     poll_interval_ns: u64 = 50 * std.time.ns_per_ms,
     /// Maximum number of entries retained by `rescan()` snapshots. A rescan
     /// that would exceed this bound emits an overflow event instead.
@@ -73,8 +97,26 @@ pub const Options = struct {
 
 const Impl = union(enum) {
     inotify: inotify.Inotify,
+    kqueue: kqueue.Kqueue,
+    windows: windows.WindowsWatcher,
     poll: poll.Poll,
 };
+
+fn initPoll(
+    allocator: Allocator,
+    io: Io,
+    path_str: []const u8,
+    options: Options,
+) !poll.Poll {
+    return poll.Poll.init(allocator, io, path_str, .{
+        .recursive = options.recursive,
+        .follow_symlinks = options.follow_symlinks,
+        .max_queue = options.max_queue,
+        .coalesce = options.coalesce,
+        .poll_interval_ns = options.poll_interval_ns,
+        .rescan_max_entries = options.rescan_max_entries,
+    });
+}
 
 pub const Watcher = struct {
     allocator: Allocator,
@@ -90,17 +132,28 @@ pub const Watcher = struct {
         options: Options,
     ) !Watcher {
         const impl: Impl = switch (options.backend) {
-            .poll => .{ .poll = try poll.Poll.init(allocator, io, path_str, .{
-                .recursive = options.recursive,
-                .follow_symlinks = options.follow_symlinks,
-                .max_queue = options.max_queue,
-                .coalesce = options.coalesce,
-                .poll_interval_ns = options.poll_interval_ns,
-                .rescan_max_entries = options.rescan_max_entries,
-            }) },
+            .poll => .{ .poll = try initPoll(allocator, io, path_str, options) },
             .inotify => blk: {
                 if (comptime builtin.os.tag != .linux) return error.Unsupported;
                 break :blk .{ .inotify = try inotify.Inotify.init(allocator, io, path_str, .{
+                    .recursive = options.recursive,
+                    .max_queue = options.max_queue,
+                    .coalesce = options.coalesce,
+                    .rescan_max_entries = options.rescan_max_entries,
+                }) };
+            },
+            .kqueue => blk: {
+                if (comptime !kqueue_supported) return error.Unsupported;
+                break :blk .{ .kqueue = try kqueue.Kqueue.init(allocator, io, path_str, .{
+                    .recursive = options.recursive,
+                    .max_queue = options.max_queue,
+                    .coalesce = options.coalesce,
+                    .rescan_max_entries = options.rescan_max_entries,
+                }) };
+            },
+            .windows => blk: {
+                if (comptime builtin.os.tag != .windows) return error.Unsupported;
+                break :blk .{ .windows = try windows.WindowsWatcher.init(allocator, io, path_str, .{
                     .recursive = options.recursive,
                     .max_queue = options.max_queue,
                     .coalesce = options.coalesce,
@@ -120,15 +173,32 @@ pub const Watcher = struct {
                         error.OutOfMemory => return err,
                         else => {},
                     }
+                } else if (comptime kqueue_supported) {
+                    if (kqueue.Kqueue.init(allocator, io, path_str, .{
+                        .recursive = options.recursive,
+                        .max_queue = options.max_queue,
+                        .coalesce = options.coalesce,
+                        .rescan_max_entries = options.rescan_max_entries,
+                    })) |be| {
+                        break :blk .{ .kqueue = be };
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {},
+                    }
+                } else if (comptime builtin.os.tag == .windows) {
+                    if (windows.WindowsWatcher.init(allocator, io, path_str, .{
+                        .recursive = options.recursive,
+                        .max_queue = options.max_queue,
+                        .coalesce = options.coalesce,
+                        .rescan_max_entries = options.rescan_max_entries,
+                    })) |be| {
+                        break :blk .{ .windows = be };
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {},
+                    }
                 }
-                break :blk .{ .poll = try poll.Poll.init(allocator, io, path_str, .{
-                    .recursive = options.recursive,
-                    .follow_symlinks = options.follow_symlinks,
-                    .max_queue = options.max_queue,
-                    .coalesce = options.coalesce,
-                    .poll_interval_ns = options.poll_interval_ns,
-                    .rescan_max_entries = options.rescan_max_entries,
-                }) };
+                break :blk .{ .poll = try initPoll(allocator, io, path_str, options) };
             },
         };
 
@@ -185,6 +255,8 @@ pub const Watcher = struct {
     fn nextRaw(self: *Watcher, timeout_ns: u64) !?Event {
         return switch (self.impl) {
             .inotify => |*be| be.next(timeout_ns),
+            .kqueue => |*be| be.next(timeout_ns),
+            .windows => |*be| be.next(timeout_ns),
             .poll => |*be| be.next(timeout_ns),
         };
     }
@@ -197,6 +269,8 @@ pub const Watcher = struct {
     pub fn rescan(self: *Watcher) !void {
         return switch (self.impl) {
             .inotify => |*be| be.rescan(),
+            .kqueue => |*be| be.rescan(),
+            .windows => |*be| be.rescan(),
             .poll => |*be| be.rescan(),
         };
     }
@@ -205,6 +279,8 @@ pub const Watcher = struct {
         self.debouncer.deinit();
         switch (self.impl) {
             .inotify => |*be| be.deinit(),
+            .kqueue => |*be| be.deinit(),
+            .windows => |*be| be.deinit(),
             .poll => |*be| be.deinit(),
         }
         self.* = undefined;
@@ -220,6 +296,12 @@ fn nowNs(io: Io) i96 {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    // `mapping` is a public namespace rather than a runtime dependency of the
+    // facade, so reference it explicitly to include its pure mapping tests.
+    _ = @import("watch/mapping.zig");
+}
 
 test "auto watcher emits events or falls back cleanly" {
     var tmp = testing.tmpDir(.{});
@@ -248,6 +330,14 @@ test "auto watcher emits events or falls back cleanly" {
         } else break;
     }
     try testing.expect(found);
+}
+
+test "explicit foreign native backend returns Unsupported" {
+    const foreign: Backend = if (comptime builtin.os.tag == .windows) .kqueue else .windows;
+    try testing.expectError(
+        error.Unsupported,
+        Watcher.init(testing.allocator, testing.io, ".", .{ .backend = foreign }),
+    );
 }
 
 fn openInotifyWatcher(tmp: *testing.TmpDir, options: Options) !Watcher {

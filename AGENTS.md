@@ -12,9 +12,11 @@
 - No external packages. `build.zig.zon` keeps `.dependencies = .{}`.
 - Use `std.Io.Dir` / `std.Io.File` with an explicit `io: std.Io`. Do not add
   new `std.fs` usage.
-- Linux is the reference platform for `lock` and the inotify watcher. Other
-  platforms must degrade explicitly (`error.Unsupported`) or use the polling
-  watcher; never pretend an unsupported durability/locking guarantee.
+- Linux is the reference platform and the only runtime-tested platform for
+  `lock` and `watch`. macOS/BSD use kqueue/`flock` and Windows uses
+  `ReadDirectoryChangesW`/`LockFileEx`; those backends are compile-verified
+  only here. Never claim runtime correctness for them. Other platforms must
+  degrade explicitly (`error.Unsupported`) or use the polling watcher.
 - Public APIs take explicit allocators and/or `std.Io`; no hidden globals.
 - Event paths returned by `watch` are owned; document and preserve that.
 
@@ -35,13 +37,24 @@ src/
   mmap_posix.zig  POSIX mmap/madvise primitives
   mmap_unsupported.zig explicit non-POSIX degradation
   mmap_test.zig   mmap tests (imported by mmap.zig)
-  lock.zig        Linux OFD locks
-  watch.zig       public watcher facade
+  lock.zig        public lock facade + shared retry/deadline logic
+  lock/linux.zig  Linux OFD fcntl backend
+  lock/flock.zig  macOS/BSD flock backend (compile-verified only)
+  lock/windows.zig Windows LockFileEx backend (compile-verified only)
+  lock/unsupported.zig explicit degradation
+  watch.zig       public watcher facade + backend selection
   watch/event.zig shared event queue
   watch/filter.zig kind/suffix filters + per-path debouncer
+  watch/mapping.zig pure kqueue/Windows event mappings (tested on Linux)
+  watch/rescan.zig shared snapshot-diff rescan
   watch/inotify.zig Linux backend
-  watch/inotify_rescan.zig snapshot-diff rescan for inotify
   watch/inotify_unsupported.zig explicit non-Linux degradation
+  watch/kqueue.zig macOS/BSD backend (compile-verified only)
+  watch/kqueue_sys.zig raw kqueue/kevent interfaces
+  watch/kqueue_unsupported.zig explicit non-kqueue degradation
+  watch/windows.zig Windows backend (compile-verified only)
+  watch/windows_sys.zig raw ReadDirectoryChangesW interfaces
+  watch/windows_unsupported.zig explicit non-Windows degradation
   watch/poll.zig  portable polling backend
   copy.zig        recursive copy/remove
   copy/options.zig public copy options/stats
@@ -70,9 +83,15 @@ steps over one giant file.
   synthesizes created/deleted events from a bounded snapshot; it is not a
   journal. `debounce_ns` is leading-edge per path; `kinds` is a false-by-default
   bitmask with `.all` as the default; `extensions` is a borrowed suffix slice.
-  Overflow markers bypass both kind and suffix filters.
+  Overflow markers bypass both kind and suffix filters. `Backend.auto` selects
+  inotify/kqueue/ReadDirectoryChangesW/polling by target; explicit foreign
+  backends return `error.Unsupported`. kqueue reports renames as delete +
+  create; Windows pairs `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both arrive.
 - `lock.Wait` uses `@"try"` because `try` is a Zig keyword. `.timeout` is only
   valid with `acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified`.
+  Linux uses OFD fcntl locks, macOS/BSD use `flock`, and Windows uses
+  `LockFileEx`; the retry/timeout loop is shared in `lock.zig`. `release` is
+  idempotent on every backend.
 - `copy.copyTree` copies to exactly `dst_path`; it does not append a basename.
   `hardlinks = .link` falls back to a byte copy and reports both counters.
   `sparse` and `preserve_xattrs` are Linux-first, best-effort, and counted in
@@ -98,8 +117,12 @@ steps over one giant file.
    backend/filesystem is unavailable (`error.SkipZigTest`).
 5. Run watcher and lock tests repeatedly (at least 5x) to catch timing
    flakiness: `zig build test-watch` and `zig build test-lock`.
-6. Do not commit with failing tests or claims of unimplemented features.
-7. Keep `.zig-cache/` and `zig-out/` out of git.
+6. Cross-compile checks must pass without executing:
+   `zig build check-cross` (aarch64-macos, x86_64-windows-gnu,
+   x86_64-linux-gnu), plus `zig test src/root.zig -target ... -fno-emit-bin`.
+   These prove compilation only; do not describe them as runtime verification.
+7. Do not commit with failing tests or claims of unimplemented features.
+8. Keep `.zig-cache/` and `zig-out/` out of git.
 
 ## Commit
 

@@ -13,7 +13,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const event = @import("event.zig");
 const path = @import("../path.zig");
-const rescan_impl = @import("inotify_rescan.zig");
+const rescan_impl = @import("rescan.zig");
 
 pub const Config = struct {
     recursive: bool = true,

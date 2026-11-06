@@ -1,10 +1,14 @@
-//! Snapshot-diff rescan for the inotify backend.
+//! Snapshot-diff rescan shared by the native watcher backends.
 //!
-//! The inotify queue is lossy: when the kernel queue overflows or the process
-//! is descheduled for a long time, events can be missed. `rescan` walks the
+//! Kernel event queues are lossy: when a queue overflows or the process is
+//! descheduled for a long time, events can be missed. `rescan` walks the
 //! watched tree and synthesizes created/deleted events for paths that differ
 //! from the last known snapshot. It is a bounded recovery aid, not a journal;
 //! modifications are not synthesized and renames appear as delete + create.
+//!
+//! The backend type must expose:
+//!   allocator, io, root_abs, file_filter, recursive, snapshot,
+//!   rescan_max_entries, queue, addWatchTree(), removeWatchTree()
 
 const std = @import("std");
 const Io = std.Io;
