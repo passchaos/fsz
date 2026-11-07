@@ -20,6 +20,8 @@ pub const Iterator = struct {
     /// only when `follow_symlinks` is enabled.
     visited: std.StringHashMap(void),
     root_key: ?[]u8,
+    /// Reused scratch buffer for `nextBorrowed` paths.
+    path_buf: std.ArrayList(u8),
 
     const Name = struct {
         name: []u8,
@@ -41,9 +43,9 @@ pub const Iterator = struct {
         cycle_key: ?[]u8,
     };
 
-    /// Returns the next entry in depth-first order, or `null` when done.
-    /// The returned `Entry.path` is owned by the caller.
-    pub fn next(self: *Iterator) !?types.Entry {
+    /// Returns the next entry with a borrowed path. The path is valid until
+    /// the next `next`/`nextBorrowed` call or `deinit`.
+    pub fn nextBorrowed(self: *Iterator) !?types.BorrowedEntry {
         while (self.stack.items.len > 0) {
             var top = &self.stack.items[self.stack.items.len - 1];
             if (top.index >= top.names.items.len) {
@@ -86,8 +88,7 @@ pub const Iterator = struct {
                 if (!known_include and !known_descend) continue;
 
                 if (known_descend and !known_include) {
-                    const rel = try types.joinRel(self.allocator, top.rel_dir, name);
-                    defer self.allocator.free(rel);
+                    try self.setPath(top.rel_dir, name);
                     const opened = top.dir.openDir(self.io, name, .{
                         .iterate = true,
                         .follow_symlinks = false,
@@ -96,7 +97,7 @@ pub const Iterator = struct {
                         else => return err,
                     };
                     if (opened) |child| {
-                        self.pushChild(child, rel, child_depth) catch |err| {
+                        self.pushChild(child, self.path_buf.items, child_depth) catch |err| {
                             child.close(self.io);
                             return err;
                         };
@@ -124,14 +125,7 @@ pub const Iterator = struct {
             const descend = is_dir and
                 (if (self.options.max_depth) |max| child_depth < max else true);
 
-            // Only materialize the relative path when it is needed for an
-            // entry or for descending. The same allocation is transferred to
-            // the returned entry, so files are no longer allocated twice.
-            var rel: ?[]u8 = null;
-            errdefer if (rel) |r| self.allocator.free(r);
-            if (include or descend) {
-                rel = try types.joinRel(self.allocator, top.rel_dir, name);
-            }
+            if (include or descend) try self.setPath(top.rel_dir, name);
 
             if (descend) {
                 const opened = top.dir.openDir(self.io, name, .{
@@ -142,29 +136,47 @@ pub const Iterator = struct {
                     else => return err,
                 };
                 if (opened) |child| {
-                    self.pushChild(child, rel.?, child_depth) catch |err| {
+                    self.pushChild(child, self.path_buf.items, child_depth) catch |err| {
                         child.close(self.io);
                         return err;
                     };
                 }
             }
 
-            var entry: ?types.Entry = null;
             if (include) {
-                entry = .{
-                    .path = rel.?,
+                return .{
+                    .path = self.path_buf.items,
                     .kind = st.kind,
                     .size = st.size,
                     .mtime = st.mtime.nanoseconds,
                     .inode = @intCast(st.inode),
                 };
-                rel = null;
             }
-
-            if (rel) |r| self.allocator.free(r);
-            if (entry) |e| return e;
         }
         return null;
+    }
+
+    /// Returns the next entry with an owned path. The caller frees it with
+    /// `Entry.deinit`/`walk.free`.
+    pub fn next(self: *Iterator) !?types.Entry {
+        const borrowed = try self.nextBorrowed() orelse return null;
+        const owned = try self.allocator.dupe(u8, borrowed.path);
+        return .{
+            .path = owned,
+            .kind = borrowed.kind,
+            .size = borrowed.size,
+            .mtime = borrowed.mtime,
+            .inode = borrowed.inode,
+        };
+    }
+
+    fn setPath(self: *Iterator, rel_dir: []const u8, name: []const u8) !void {
+        self.path_buf.clearRetainingCapacity();
+        if (rel_dir.len > 0) {
+            try self.path_buf.appendSlice(self.allocator, rel_dir);
+            try self.path_buf.append(self.allocator, path.sep);
+        }
+        try self.path_buf.appendSlice(self.allocator, name);
     }
 
     /// Releases all pending names, directory handles, and cycle-detection
@@ -178,6 +190,7 @@ pub const Iterator = struct {
         }
         self.visited.deinit();
         self.stack.deinit(self.allocator);
+        self.path_buf.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -261,6 +274,7 @@ pub fn iterate(
         .stack = .empty,
         .visited = .init(allocator),
         .root_key = null,
+        .path_buf = .empty,
     };
     errdefer self.deinit();
 
@@ -326,6 +340,27 @@ fn expectPaths(entries: []const types.Entry, expected: []const []const u8) !void
     for (entries, expected) |entry, want| {
         try testing.expectEqualStrings(want, entry.path);
     }
+}
+
+test "borrowed iteration yields the same deterministic order" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/one.txt", .data = "1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "r" });
+
+    var it = try iterate(testing.allocator, tmp.dir, io, .{});
+    defer it.deinit();
+
+    const expected = [_][]const u8{ "a", "a/one.txt", "root.txt" };
+    var index: usize = 0;
+    while (try it.nextBorrowed()) |entry| {
+        try testing.expect(index < expected.len);
+        try testing.expectEqualStrings(expected[index], entry.path);
+        index += 1;
+    }
+    try testing.expectEqual(expected.len, index);
 }
 
 test "iterate order matches collect on a mixed tree" {

@@ -171,6 +171,9 @@ while (try it.next()) |entry| {
 - Memory is bounded by the not-yet-consumed names along the current DFS path
   plus the directory stack, not by the whole tree. `collect` still
   materializes all entries.
+- `Iterator.nextBorrowed()` returns the same entries with a path that is valid
+  only until the next iterator call. It avoids per-entry path allocation for
+  scanners such as `watch` polling and rescan.
 - `deinit` must be called even when iteration stops early; it closes open
   directory handles and frees pending names.
 
@@ -427,7 +430,7 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 118 unit tests + 7 integration tests (125 total) in Debug,
+Current suite: 119 unit tests + 7 integration tests (126 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, `x86_64-linux-gnu`,

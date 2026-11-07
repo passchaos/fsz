@@ -22,6 +22,18 @@ pub const Entry = struct {
     }
 };
 
+/// A zero-allocation view returned by `Iterator.nextBorrowed`.
+///
+/// `path` points into the iterator's scratch buffer and is valid only until
+/// the next `nextBorrowed`/`next` call or `Iterator.deinit`.
+pub const BorrowedEntry = struct {
+    path: []const u8,
+    kind: Io.File.Kind,
+    size: u64,
+    mtime: i96,
+    inode: u64,
+};
+
 pub const Options = struct {
     /// Maximum depth relative to `dir`. Direct children have depth 1.
     /// `null` means unlimited; `0` yields no entries.

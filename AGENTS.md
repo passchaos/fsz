@@ -94,7 +94,8 @@ steps over one giant file.
   names sorted before descending); free with `walk.free` or each
   `Entry.deinit`. `walk.iterate` streams the same order with memory bounded by
   pending names along the current DFS path; always call `Iterator.deinit`,
-  even after stopping early.
+  even after stopping early. `Iterator.nextBorrowed` yields a path valid only
+  until the next call and is intended for zero-allocation scanners.
 - `watch` coalesces adjacent duplicates and emits a `kind = .overflow` marker
   when the bounded queue drops events or a backend loses tracking. `rescan()`
   synthesizes created/deleted events from a bounded snapshot; it is not a

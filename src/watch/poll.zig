@@ -178,16 +178,13 @@ pub const Poll = struct {
 
         var entry_count: usize = 0;
         if (it_opt) |*it| {
-            while (try it.next()) |entry| {
+            while (try it.nextBorrowed()) |entry| {
                 entry_count += 1;
                 if (mode == .rescan and entry_count > self.rescan_max_entries) {
                     self.queue.notifyOverflow();
                     return;
                 }
-                if (!self.accepted(entry.path)) {
-                    self.allocator.free(entry.path);
-                    continue;
-                }
+                if (!self.accepted(entry.path)) continue;
 
                 const state: State = .{
                     .kind = entry.kind,
@@ -200,32 +197,27 @@ pub const Poll = struct {
                     // Reuse the old key instead of allocating a duplicate.
                     const old_key = old_entry.key_ptr.*;
                     const old_state = old_entry.value_ptr.*;
-                    const gop = new_map.getOrPut(old_key) catch |err| {
-                        self.allocator.free(entry.path);
-                        return err;
-                    };
+                    const gop = new_map.getOrPut(old_key) catch |err| return err;
                     if (!gop.found_existing) gop.value_ptr.* = state;
-                    // The old snapshot key is reused; this walker-owned copy is
-                    // no longer needed.
-                    self.allocator.free(entry.path);
                     if (mode == .normal and stateChanged(old_state, state)) {
                         try modified.append(self.allocator, old_key);
                     }
                 } else {
-                    const gop = new_map.getOrPut(entry.path) catch |err| {
-                        self.allocator.free(entry.path);
+                    const owned = try self.allocator.dupe(u8, entry.path);
+                    const gop = new_map.getOrPut(owned) catch |err| {
+                        self.allocator.free(owned);
                         return err;
                     };
                     if (gop.found_existing) {
-                        self.allocator.free(entry.path);
+                        self.allocator.free(owned);
                     } else {
                         gop.value_ptr.* = state;
-                        new_keys.append(self.allocator, entry.path) catch |err| {
-                            _ = new_map.remove(entry.path);
-                            self.allocator.free(entry.path);
+                        new_keys.append(self.allocator, owned) catch |err| {
+                            _ = new_map.remove(owned);
+                            self.allocator.free(owned);
                             return err;
                         };
-                        try created.append(self.allocator, entry.path);
+                        try created.append(self.allocator, owned);
                     }
                 }
             }

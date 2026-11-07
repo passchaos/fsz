@@ -62,7 +62,7 @@ pub fn rescan(self: anytype) !void {
     var entry_count: usize = 0;
     if (it_opt) |*it| {
         while (true) {
-            const maybe_entry = it.next() catch |err| switch (err) {
+            const maybe_entry = it.nextBorrowed() catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     self.queue.notifyOverflow();
@@ -77,35 +77,29 @@ pub fn rescan(self: anytype) !void {
                 self.queue.notifyOverflow();
                 return;
             }
-            if (!accepted(self, entry.path)) {
-                self.allocator.free(entry.path);
-                continue;
-            }
+            if (!accepted(self, entry.path)) continue;
 
             if (self.snapshot.getEntry(entry.path)) |old_entry| {
                 // Reuse the old key instead of allocating a duplicate.
                 const old_key = old_entry.key_ptr.*;
-                const gop = new_map.getOrPut(old_key) catch |err| {
-                    self.allocator.free(entry.path);
-                    return err;
-                };
+                const gop = new_map.getOrPut(old_key) catch |err| return err;
                 if (!gop.found_existing) gop.value_ptr.* = entry.kind;
-                self.allocator.free(entry.path);
             } else {
-                const gop = new_map.getOrPut(entry.path) catch |err| {
-                    self.allocator.free(entry.path);
+                const owned = try self.allocator.dupe(u8, entry.path);
+                const gop = new_map.getOrPut(owned) catch |err| {
+                    self.allocator.free(owned);
                     return err;
                 };
                 if (gop.found_existing) {
-                    self.allocator.free(entry.path);
+                    self.allocator.free(owned);
                 } else {
                     gop.value_ptr.* = entry.kind;
-                    new_keys.append(self.allocator, entry.path) catch |err| {
-                        _ = new_map.remove(entry.path);
-                        self.allocator.free(entry.path);
+                    new_keys.append(self.allocator, owned) catch |err| {
+                        _ = new_map.remove(owned);
+                        self.allocator.free(owned);
                         return err;
                     };
-                    try created.append(self.allocator, entry.path);
+                    try created.append(self.allocator, owned);
                 }
             }
         }

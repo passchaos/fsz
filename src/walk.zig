@@ -13,10 +13,14 @@ const types = @import("walk/types.zig");
 const iterator_mod = @import("walk/iterator.zig");
 
 pub const Entry = types.Entry;
+pub const BorrowedEntry = types.BorrowedEntry;
 pub const Options = types.Options;
 pub const Iterator = iterator_mod.Iterator;
 pub const iterate = iterator_mod.iterate;
 
+/// `Iterator.nextBorrowed` yields the same order without allocating a path per
+/// entry; the path is valid only until the next iterator call.
+///
 /// Collects entries beneath `dir` in deterministic depth-first order.
 ///
 /// This is a convenience wrapper around `iterate`; the result is
