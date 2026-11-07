@@ -278,6 +278,18 @@ fn classMatches(pat: []const u8, cls: Class, c: u8, opts: MatchOptions) bool {
 
 const testing = std.testing;
 
+fn globFuzz(_: void, smith: *std.testing.Smith) !void {
+    var pattern_buf: [128]u8 = undefined;
+    const pattern_len: usize = @intCast(smith.slice(&pattern_buf));
+    var path_buf: [128]u8 = undefined;
+    const path_len: usize = @intCast(smith.slice(&path_buf));
+    _ = matchesWith(pattern_buf[0..pattern_len], path_buf[0..path_len], .{});
+}
+
+test "glob matching never panics" {
+    try testing.fuzz({}, globFuzz, .{});
+}
+
 fn expectMatch(pattern: []const u8, path: []const u8, expected: bool) !void {
     try testing.expectEqual(expected, matches(pattern, path));
 }

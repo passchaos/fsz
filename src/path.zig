@@ -440,6 +440,17 @@ pub fn sanitizeRelative(alloc: Allocator, p: []const u8) SanitizeError![]u8 {
     return norm;
 }
 
+fn normalizeFuzz(_: void, smith: *std.testing.Smith) !void {
+    var buf: [128]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buf));
+    const out = try normalize(std.testing.allocator, buf[0..len]);
+    defer std.testing.allocator.free(out);
+}
+
+test "normalize never panics" {
+    try std.testing.fuzz({}, normalizeFuzz, .{});
+}
+
 test {
     _ = @import("path_test.zig");
     _ = @import("path_windows_test.zig");

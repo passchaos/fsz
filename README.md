@@ -417,9 +417,10 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 109 unit tests + 7 integration tests (116 total) in Debug,
-ReleaseSafe, and ReleaseFast. `zig build check-cross` compiles the library,
-unit tests, and integration tests for `aarch64-macos`, `x86_64-windows-gnu`,
-and `x86_64-linux-gnu` without executing them. Runtime tests are Linux-first:
-the inotify and OFD lock backends are exercised here, while kqueue,
-`ReadDirectoryChangesW`, `flock`, and `LockFileEx` are compile-verified only.
+Current suite: 114 unit tests + 7 integration tests (121 total) in Debug,
+ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
+`zig build check-cross` compiles the library, unit tests, and integration
+tests for `aarch64-macos`, `x86_64-windows-gnu`, and `x86_64-linux-gnu`
+without executing them. Runtime tests are Linux-first: the inotify and OFD
+lock backends are exercised here, while kqueue, `ReadDirectoryChangesW`,
+`flock`, and `LockFileEx` are compile-verified only.
