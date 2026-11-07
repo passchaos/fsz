@@ -118,6 +118,48 @@ fn initPoll(
     });
 }
 
+fn initInotify(
+    allocator: Allocator,
+    io: Io,
+    path_str: []const u8,
+    options: Options,
+) !inotify.Inotify {
+    return inotify.Inotify.init(allocator, io, path_str, .{
+        .recursive = options.recursive,
+        .max_queue = options.max_queue,
+        .coalesce = options.coalesce,
+        .rescan_max_entries = options.rescan_max_entries,
+    });
+}
+
+fn initKqueue(
+    allocator: Allocator,
+    io: Io,
+    path_str: []const u8,
+    options: Options,
+) !kqueue.Kqueue {
+    return kqueue.Kqueue.init(allocator, io, path_str, .{
+        .recursive = options.recursive,
+        .max_queue = options.max_queue,
+        .coalesce = options.coalesce,
+        .rescan_max_entries = options.rescan_max_entries,
+    });
+}
+
+fn initWindows(
+    allocator: Allocator,
+    io: Io,
+    path_str: []const u8,
+    options: Options,
+) !windows.WindowsWatcher {
+    return windows.WindowsWatcher.init(allocator, io, path_str, .{
+        .recursive = options.recursive,
+        .max_queue = options.max_queue,
+        .coalesce = options.coalesce,
+        .rescan_max_entries = options.rescan_max_entries,
+    });
+}
+
 pub const Watcher = struct {
     allocator: Allocator,
     io: Io,
@@ -135,63 +177,33 @@ pub const Watcher = struct {
             .poll => .{ .poll = try initPoll(allocator, io, path_str, options) },
             .inotify => blk: {
                 if (comptime builtin.os.tag != .linux) return error.Unsupported;
-                break :blk .{ .inotify = try inotify.Inotify.init(allocator, io, path_str, .{
-                    .recursive = options.recursive,
-                    .max_queue = options.max_queue,
-                    .coalesce = options.coalesce,
-                    .rescan_max_entries = options.rescan_max_entries,
-                }) };
+                break :blk .{ .inotify = try initInotify(allocator, io, path_str, options) };
             },
             .kqueue => blk: {
                 if (comptime !kqueue_supported) return error.Unsupported;
-                break :blk .{ .kqueue = try kqueue.Kqueue.init(allocator, io, path_str, .{
-                    .recursive = options.recursive,
-                    .max_queue = options.max_queue,
-                    .coalesce = options.coalesce,
-                    .rescan_max_entries = options.rescan_max_entries,
-                }) };
+                break :blk .{ .kqueue = try initKqueue(allocator, io, path_str, options) };
             },
             .windows => blk: {
                 if (comptime builtin.os.tag != .windows) return error.Unsupported;
-                break :blk .{ .windows = try windows.WindowsWatcher.init(allocator, io, path_str, .{
-                    .recursive = options.recursive,
-                    .max_queue = options.max_queue,
-                    .coalesce = options.coalesce,
-                    .rescan_max_entries = options.rescan_max_entries,
-                }) };
+                break :blk .{ .windows = try initWindows(allocator, io, path_str, options) };
             },
             .auto => blk: {
                 if (comptime builtin.os.tag == .linux) {
-                    if (inotify.Inotify.init(allocator, io, path_str, .{
-                        .recursive = options.recursive,
-                        .max_queue = options.max_queue,
-                        .coalesce = options.coalesce,
-                        .rescan_max_entries = options.rescan_max_entries,
-                    })) |be| {
+                    if (initInotify(allocator, io, path_str, options)) |be| {
                         break :blk .{ .inotify = be };
                     } else |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {},
                     }
                 } else if (comptime kqueue_supported) {
-                    if (kqueue.Kqueue.init(allocator, io, path_str, .{
-                        .recursive = options.recursive,
-                        .max_queue = options.max_queue,
-                        .coalesce = options.coalesce,
-                        .rescan_max_entries = options.rescan_max_entries,
-                    })) |be| {
+                    if (initKqueue(allocator, io, path_str, options)) |be| {
                         break :blk .{ .kqueue = be };
                     } else |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {},
                     }
                 } else if (comptime builtin.os.tag == .windows) {
-                    if (windows.WindowsWatcher.init(allocator, io, path_str, .{
-                        .recursive = options.recursive,
-                        .max_queue = options.max_queue,
-                        .coalesce = options.coalesce,
-                        .rescan_max_entries = options.rescan_max_entries,
-                    })) |be| {
+                    if (initWindows(allocator, io, path_str, options)) |be| {
                         break :blk .{ .windows = be };
                     } else |err| switch (err) {
                         error.OutOfMemory => return err,
