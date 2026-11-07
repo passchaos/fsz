@@ -427,8 +427,8 @@ zig build bench               # ReleaseFast microbenchmarks
 Current suite: 117 unit tests + 7 integration tests (124 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
-tests for `aarch64-macos`, `x86_64-windows-gnu`, and `x86_64-linux-gnu`
-without executing them. Runtime tests are Linux-first: the inotify and OFD
+tests for `aarch64-macos`, `x86_64-windows-gnu`, `x86_64-linux-gnu`,
+`aarch64-linux-gnu`, and `riscv64-linux-gnu` without executing them. Runtime tests are Linux-first: the inotify and OFD
 lock backends are exercised here, while kqueue, `ReadDirectoryChangesW`,
 `flock`, and `LockFileEx` are compile-verified only.
 

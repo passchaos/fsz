@@ -141,7 +141,8 @@ steps over one giant file.
    flakiness: `zig build test-watch` and `zig build test-lock`.
 6. Cross-compile checks must pass without executing:
    `zig build check-cross` (aarch64-macos, x86_64-windows-gnu,
-   x86_64-linux-gnu), plus `zig test src/root.zig -target ... -fno-emit-bin`.
+   x86_64-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu), plus
+   `zig test src/root.zig -target ... -fno-emit-bin`.
    These prove compilation only; do not describe them as runtime verification.
 7. Do not commit with failing tests or claims of unimplemented features.
 8. Keep `.zig-cache/` and `zig-out/` out of git.

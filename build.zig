@@ -109,6 +109,8 @@ pub fn build(b: *std.Build) void {
         "aarch64-macos",
         "x86_64-windows-gnu",
         "x86_64-linux-gnu",
+        "aarch64-linux-gnu",
+        "riscv64-linux-gnu",
     };
     inline for (cross_triples) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid cross target");
