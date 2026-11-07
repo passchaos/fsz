@@ -18,7 +18,7 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | `temp` | Unique file/dir names with prefix/suffix; `Guard` removal on deinit |
 | `path` | `normalize`, `join`, `resolve`, `isSubpath`, `isAbsolute`, `extension`, `stem`, `withExtension`, `basename`, `dirname`, `relative`, `sanitizeRelative`; `path.windows` lexical drive/UNC helpers |
 | `glob` | `matches` (`*`, `?`, `**`, `[abc]`, `[a-z]`, `[!a]`) and `matchesWith` (escapes, `{a,b}`, case-insensitive) |
-| `walk` | Deterministic DFS `collect` and bounded streaming `iterate` with depth/follow/include/extension/hidden filters and metadata |
+| `walk` | Deterministic DFS `collect`/`iterate` plus unsorted streaming `iterateUnsorted`, with depth/follow/include/extension/hidden filters and metadata |
 | `durable` | `syncFile`, `syncDir`, `syncPath` |
 | `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `flushRange`, `resize` (grow/shrink), `advise`, `deinit` |
 | `lock` | Whole-file Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout, `setMode` upgrade/downgrade |
@@ -174,6 +174,9 @@ while (try it.next()) |entry| {
 - `Iterator.nextBorrowed()` returns the same entries with a path that is valid
   only until the next iterator call. It avoids per-entry path allocation for
   scanners such as `watch` polling and rescan.
+- `walk.iterateUnsorted` streams entries in filesystem iteration order without
+  collecting or sorting each directory's names. It is used by the polling
+  watcher and `rescan`, which do not require deterministic order.
 - `deinit` must be called even when iteration stops early; it closes open
   directory handles and frees pending names.
 
@@ -433,7 +436,7 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 120 unit tests + 7 integration tests (127 total) in Debug,
+Current suite: 123 unit tests + 7 integration tests (130 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, `x86_64-linux-gnu`,

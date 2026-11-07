@@ -144,12 +144,12 @@ pub const Poll = struct {
     }
 
     fn scan(self: *Poll, mode: ScanMode) !void {
-        var it_opt: ?walk.Iterator = null;
+        var it_opt: ?walk.UnsortedIterator = null;
         defer if (it_opt) |*it| it.deinit();
 
         if (Io.Dir.cwd().openDir(self.io, self.root_abs, .{ .iterate = true })) |dir| {
             defer dir.close(self.io);
-            it_opt = try walk.iterate(self.allocator, dir, self.io, .{
+            it_opt = try walk.iterateUnsorted(self.allocator, dir, self.io, .{
                 .max_depth = if (self.recursive) null else 1,
                 .follow_symlinks = self.follow_symlinks,
                 .include_dirs = true,

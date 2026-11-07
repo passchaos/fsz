@@ -37,6 +37,7 @@ src/
   walk.zig        deterministic DFS collect + streaming facade
   walk/types.zig  Entry/Options/join helpers
   walk/iterator.zig streaming sorted DFS iterator
+  walk/unsorted.zig streaming unsorted scanner iterator
   durable.zig     fsync barriers
   mmap.zig        memory mappings
   mmap_posix.zig  POSIX mmap/madvise primitives
@@ -96,6 +97,8 @@ steps over one giant file.
   pending names along the current DFS path; always call `Iterator.deinit`,
   even after stopping early. `Iterator.nextBorrowed` yields a path valid only
   until the next call and is intended for zero-allocation scanners.
+  `walk.iterateUnsorted` skips per-directory name collection/sorting for
+  scanners that do not need deterministic order.
 - `watch` coalesces adjacent duplicates and emits a `kind = .overflow` marker
   when the bounded queue drops events or a backend loses tracking. `rescan()`
   synthesizes created/deleted events from a bounded snapshot; it is not a

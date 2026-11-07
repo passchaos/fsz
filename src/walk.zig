@@ -11,12 +11,15 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const types = @import("walk/types.zig");
 const iterator_mod = @import("walk/iterator.zig");
+const unsorted_mod = @import("walk/unsorted.zig");
 
 pub const Entry = types.Entry;
 pub const BorrowedEntry = types.BorrowedEntry;
 pub const Options = types.Options;
 pub const Iterator = iterator_mod.Iterator;
 pub const iterate = iterator_mod.iterate;
+pub const UnsortedIterator = unsorted_mod.Iterator;
+pub const iterateUnsorted = unsorted_mod.iterate;
 
 /// `Iterator.nextBorrowed` yields the same order without allocating a path per
 /// entry; the path is valid only until the next iterator call.
