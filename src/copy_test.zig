@@ -93,6 +93,24 @@ fn getXattr(path: [*:0]const u8, name: [*:0]const u8, buffer: []u8) ?usize {
     return @min(rc, buffer.len);
 }
 
+test "reflink copy preserves content when supported" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "reflink-src.txt", .data = "reflink payload" });
+    const stats = try copy.copyTree(a, io, tmp.dir, "reflink-src.txt", tmp.dir, "reflink-dst.txt", .{
+        .reflink = true,
+    });
+    if (stats.reflinks == 0) return error.SkipZigTest;
+
+    const data = try tmp.dir.readFileAlloc(io, "reflink-dst.txt", a, .limited(64));
+    defer a.free(data);
+    try testing.expectEqualStrings("reflink payload", data);
+}
+
 test "xattr copy preserves user attributes when supported" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

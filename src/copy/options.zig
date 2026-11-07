@@ -36,6 +36,10 @@ pub const CopyOptions = struct {
     /// zeroes. Filesystems without seek-extension support fall back to a
     /// normal byte copy.
     sparse: bool = false,
+    /// Try a Linux `FICLONE` reflink before sparse or byte copying. The
+    /// destination shares data extents copy-on-write; unsupported filesystems
+    /// fall back to the normal path.
+    reflink: bool = false,
     /// Copy extended attributes best-effort on Linux. Unsupported filesystems
     /// and denied attributes are counted in `CopyStats.xattr_skipped`.
     preserve_xattrs: bool = false,
@@ -56,6 +60,8 @@ pub const CopyStats = struct {
     hardlink_fallbacks: usize = 0,
     /// Source bytes represented as holes in the destination by `.sparse`.
     sparse_bytes: u64 = 0,
+    /// Files successfully created as reflinks.
+    reflinks: usize = 0,
     /// Extended attributes successfully copied.
     xattrs: usize = 0,
     /// Extended attributes (or whole-file xattr operations) that were skipped.

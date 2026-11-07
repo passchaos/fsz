@@ -23,7 +23,7 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `flushRange`, `resize` (grow/shrink), `advise`, `deinit` |
 | `lock` | Whole-file Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout, `setMode` upgrade/downgrade |
 | `watch` | Linux inotify, macOS/BSD kqueue, Windows `ReadDirectoryChangesW`, and portable polling; bounded/coalescing queue, debounce/kind/suffix filters, overflow marker, `rescan` |
-| `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux xattrs; recursive remove |
+| `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux reflinks/xattrs; recursive remove |
 
 ## Backend matrix
 
@@ -316,6 +316,10 @@ writing zeroes. `CopyStats.sparse_bytes` counts source bytes represented as
 holes. Filesystems without the seek extensions fall back to a normal byte copy
 with `sparse_bytes == 0`.
 
+`reflink = true` tries a Linux `FICLONE` copy-on-write clone before sparse or
+byte copying. `CopyStats.reflinks` counts successful clones; filesystems or
+cross-device copies that do not support reflinks fall back to the normal path.
+
 `preserve_xattrs = true` copies Linux extended attributes via
 `listxattr`/`getxattr`/`setxattr`. Unsupported filesystems, denied attributes,
 and unsupported symlink xattrs increment `CopyStats.xattr_skipped` instead of
@@ -420,7 +424,7 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 116 unit tests + 7 integration tests (123 total) in Debug,
+Current suite: 117 unit tests + 7 integration tests (124 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, and `x86_64-linux-gnu`

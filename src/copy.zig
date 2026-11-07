@@ -13,6 +13,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const sparse_copy = @import("copy/sparse.zig");
+const reflink_copy = @import("copy/reflink.zig");
 const xattr_copy = @import("copy/xattr.zig");
 
 const options_mod = @import("copy/options.zig");
@@ -178,12 +179,33 @@ fn copyFile(
         }
     }
 
+    const permissions = if (ctx.options.preserve_mode)
+        src_stat.permissions
+    else
+        Io.File.Permissions.default_file;
+
+    var copied_reflink = false;
+    if (ctx.options.reflink) {
+        if (reflink_copy.copy(
+            ctx.io,
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+            permissions,
+            ctx.options.overwrite,
+        )) |ok| {
+            if (ok) {
+                ctx.stats.reflinks += 1;
+                copied_reflink = true;
+            }
+        } else |err| {
+            if (err != error.ReflinkUnsupported) return err;
+        }
+    }
+
     var copied_sparse = false;
-    if (ctx.options.sparse) {
-        const permissions = if (ctx.options.preserve_mode)
-            src_stat.permissions
-        else
-            Io.File.Permissions.default_file;
+    if (!copied_reflink and ctx.options.sparse) {
         if (sparse_copy.copy(
             ctx.io,
             src_parent,
@@ -201,7 +223,7 @@ fn copyFile(
         }
     }
 
-    if (!copied_sparse) {
+    if (!copied_reflink and !copied_sparse) {
         try src_parent.copyFile(src_name, dst_parent, dst_name, ctx.io, .{
             .permissions = if (ctx.options.preserve_mode) null else .default_file,
             .replace = ctx.options.overwrite,
