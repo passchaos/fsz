@@ -221,8 +221,11 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
   `.kinds = .{ .modified = true }` selects modified events only; the default is
   `.all`.
 - `extensions` filters by path suffix (`std.mem.endsWith`). An empty slice
-  means all paths. The slice is borrowed. Overflow markers bypass both kind and
-  suffix filtering so they are not lost.
+  means all paths. The slice is borrowed. Native backends apply the suffix
+  filter before queueing file events and keep snapshots aligned, so filtered
+  files do not consume queue capacity or appear in `rescan` diffs; directories
+  are always included. Overflow markers bypass both kind and suffix filtering
+  so they are not lost.
 - `.auto` uses inotify on Linux, kqueue on macOS/BSD, and
   `ReadDirectoryChangesW` on Windows. If the native backend cannot be
   initialized, `.auto` falls back to polling. `Backend.poll` forces polling on

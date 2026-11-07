@@ -8,6 +8,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const event = @import("event.zig");
+const mapping = @import("mapping.zig");
 const walk = @import("../walk.zig");
 const path = @import("../path.zig");
 
@@ -18,6 +19,9 @@ pub const Config = struct {
     coalesce: bool = true,
     poll_interval_ns: u64 = 50 * std.time.ns_per_ms,
     rescan_max_entries: usize = 65536,
+    /// Only snapshot and deliver file events whose path ends with one of these
+    /// suffixes. Directories are always included. The slice is borrowed.
+    extensions: []const []const u8 = &.{},
 };
 
 const ScanMode = enum { normal, rescan };
@@ -38,6 +42,7 @@ pub const Poll = struct {
     file_filter: ?[]u8,
     recursive: bool,
     follow_symlinks: bool,
+    extensions: []const []const u8,
     interval_ns: i96,
     queue: event.Queue,
     snapshot: std.StringHashMap(State),
@@ -73,6 +78,7 @@ pub const Poll = struct {
             .file_filter = setup.file_filter,
             .recursive = config.recursive and is_dir,
             .follow_symlinks = config.follow_symlinks,
+            .extensions = config.extensions,
             .interval_ns = @intCast(@max(config.poll_interval_ns, std.time.ns_per_ms)),
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .snapshot = .init(allocator),
@@ -184,7 +190,7 @@ pub const Poll = struct {
                     self.queue.notifyOverflow();
                     return;
                 }
-                if (!self.accepted(entry.path)) continue;
+                if (!self.accepted(entry.path, entry.kind)) continue;
 
                 const state: State = .{
                     .kind = entry.kind,
@@ -288,9 +294,12 @@ pub const Poll = struct {
         committed = true;
     }
 
-    fn accepted(self: *const Poll, rel: []const u8) bool {
-        if (self.file_filter) |filter| return std.mem.eql(u8, rel, filter);
-        return true;
+    fn accepted(self: *const Poll, rel: []const u8, kind: Io.File.Kind) bool {
+        if (kind == .directory) {
+            if (self.file_filter) |filter| return std.mem.eql(u8, rel, filter);
+            return true;
+        }
+        return mapping.fileMatches(self.file_filter, self.extensions, rel);
     }
 };
 

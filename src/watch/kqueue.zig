@@ -303,6 +303,7 @@ pub const Kqueue = struct {
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
             if (!self.nameAccepted(entry.name)) continue;
+            if (entry.kind != .directory and !self.fileAccepted(entry.name)) continue;
             const child_rel = try path.join(self.allocator, &.{ rel, entry.name });
             if (current.contains(child_rel)) {
                 self.allocator.free(child_rel);
@@ -394,12 +395,14 @@ pub const Kqueue = struct {
             const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
             defer self.allocator.free(child_rel);
 
-            // Snapshot every discovered path even when no event is emitted.
-            // This keeps `rescan` and `refreshDir` accurate for the initial
-            // tree and for directories moved into the watched tree.
-            try self.putSnapshot(child_rel, entry.kind);
-            if (emit_existing) {
-                try self.queue.push(.created, try self.allocator.dupe(u8, child_rel), null);
+            // Keep the snapshot aligned with the delivered event set so
+            // `rescan` does not report filtered-out paths as created/deleted.
+            const deliver = entry.kind == .directory or self.fileAccepted(entry.name);
+            if (deliver) {
+                try self.putSnapshot(child_rel, entry.kind);
+                if (emit_existing) {
+                    try self.queue.push(.created, try self.allocator.dupe(u8, child_rel), null);
+                }
             }
 
             if (entry.kind == .directory) {

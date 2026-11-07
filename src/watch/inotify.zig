@@ -12,6 +12,7 @@ const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const event = @import("event.zig");
+const mapping = @import("mapping.zig");
 const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
 const snapshot_mod = @import("snapshot.zig");
@@ -21,6 +22,9 @@ pub const Config = struct {
     max_queue: usize = 1024,
     coalesce: bool = true,
     rescan_max_entries: usize = 65536,
+    /// Only queue file events whose path ends with one of these suffixes.
+    /// Directories are always delivered. The slice is borrowed.
+    extensions: []const []const u8 = &.{},
 };
 
 const rename_grace_ns: i96 = 20 * std.time.ns_per_ms;
@@ -40,6 +44,7 @@ pub const Inotify = struct {
     /// Basename filter when `path` passed to `init` was a file.
     file_filter: ?[]u8,
     recursive: bool,
+    extensions: []const []const u8,
     queue: event.Queue,
     watches: std.AutoHashMap(i32, []u8),
     pending: std.AutoHashMap(u32, Pending),
@@ -92,6 +97,7 @@ pub const Inotify = struct {
             .root_abs = setup.root_abs,
             .file_filter = setup.file_filter,
             .recursive = config.recursive and is_dir,
+            .extensions = config.extensions,
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .watches = .init(allocator),
             .pending = .init(allocator),
@@ -105,7 +111,9 @@ pub const Inotify = struct {
         if (self.file_filter) |filter| {
             // File watches return before walking the parent directory, so the
             // watched file itself must be added to the initial snapshot.
-            try self.putSnapshot(filter, st.kind);
+            if (self.deliverEntry(filter, st.kind)) {
+                try self.putSnapshot(filter, st.kind);
+            }
         }
         return self;
     }
@@ -251,6 +259,7 @@ pub const Inotify = struct {
             self.removeSnapshotTree(old_rel);
 
             if (self.pending.fetchRemove(ev.cookie)) |old| self.allocator.free(old.value.old_path);
+            if (!self.deliverEvent(name, ev.mask)) return;
             try self.pending.put(ev.cookie, .{
                 .old_path = old_rel,
                 .at_ns = nowNs(self.io),
@@ -260,12 +269,16 @@ pub const Inotify = struct {
 
         if (ev.mask & linux.IN.MOVED_TO != 0) {
             const new_rel = try path.join(self.allocator, &.{ rel_dir, name });
+            const deliver = self.nameAccepted(name) and self.deliverEvent(name, ev.mask);
 
             if (self.pending.fetchRemove(ev.cookie)) |kv| {
                 const old_path = kv.value.old_path;
-                if (self.nameAccepted(name)) {
-                    try self.putSnapshot(new_rel, kindFromMask(ev.mask));
+                if (!deliver) {
+                    self.allocator.free(new_rel);
+                    try self.queue.push(.deleted, old_path, null);
+                    return;
                 }
+                try self.putSnapshot(new_rel, kindFromMask(ev.mask));
                 try self.queue.push(.renamed, new_rel, old_path);
                 if (ev.mask & linux.IN.ISDIR != 0) {
                     const abs = try path.join(self.allocator, &.{ self.root_abs, new_rel });
@@ -275,7 +288,7 @@ pub const Inotify = struct {
                 return;
             }
 
-            if (!self.nameAccepted(name)) {
+            if (!deliver) {
                 self.allocator.free(new_rel);
                 return;
             }
@@ -294,6 +307,10 @@ pub const Inotify = struct {
         if (ev.mask & linux.IN.CREATE != 0) {
             if (!self.nameAccepted(name)) return;
             const rel = try path.join(self.allocator, &.{ rel_dir, name });
+            if (!self.deliverEvent(name, ev.mask)) {
+                self.allocator.free(rel);
+                return;
+            }
             try self.putSnapshot(rel, kindFromMask(ev.mask));
             if (ev.mask & linux.IN.ISDIR != 0) {
                 const abs = try path.join(self.allocator, &.{ self.root_abs, rel });
@@ -308,12 +325,17 @@ pub const Inotify = struct {
             if (!self.nameAccepted(name)) return;
             const rel = try path.join(self.allocator, &.{ rel_dir, name });
             self.removeSnapshotTree(rel);
+            if (!self.deliverEvent(name, ev.mask)) {
+                self.allocator.free(rel);
+                return;
+            }
             try self.queue.push(.deleted, rel, null);
             return;
         }
 
         if (ev.mask & (linux.IN.MODIFY | linux.IN.ATTRIB | linux.IN.CLOSE_WRITE) != 0) {
             if (!self.nameAccepted(name)) return;
+            if (!self.deliverEvent(name, ev.mask)) return;
             try self.queue.push(.modified, try path.join(self.allocator, &.{ rel_dir, name }), null);
             return;
         }
@@ -323,7 +345,7 @@ pub const Inotify = struct {
             return;
         }
 
-        if (self.nameAccepted(name)) {
+        if (self.nameAccepted(name) and self.deliverEvent(name, ev.mask)) {
             try self.queue.push(.other, try path.join(self.allocator, &.{ rel_dir, name }), null);
         }
     }
@@ -331,6 +353,16 @@ pub const Inotify = struct {
     pub fn nameAccepted(self: *const Inotify, name: []const u8) bool {
         if (self.file_filter) |filter| return std.mem.eql(u8, name, filter);
         return true;
+    }
+
+    fn deliverEntry(self: *const Inotify, name: []const u8, kind: Io.File.Kind) bool {
+        if (kind == .directory) return true;
+        return mapping.fileMatches(self.file_filter, self.extensions, name);
+    }
+
+    fn deliverEvent(self: *const Inotify, name: []const u8, mask: u32) bool {
+        if (mask & linux.IN.ISDIR != 0) return true;
+        return mapping.fileMatches(self.file_filter, self.extensions, name);
     }
 
     pub fn addWatchTree(
@@ -359,12 +391,13 @@ pub const Inotify = struct {
             defer self.allocator.free(child_abs);
             const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
             defer self.allocator.free(child_rel);
-            // Snapshot every discovered path even when no event is emitted.
-            // This keeps `rescan` accurate for the initial tree, file watches,
-            // and directories moved into the watched tree.
-            try self.putSnapshot(child_rel, entry.kind);
-            if (emit_existing) {
-                try self.queue.push(.created, try self.allocator.dupe(u8, child_rel), null);
+            // Keep the snapshot aligned with the delivered event set so
+            // `rescan` does not report filtered-out paths as created/deleted.
+            if (self.deliverEntry(entry.name, entry.kind)) {
+                try self.putSnapshot(child_rel, entry.kind);
+                if (emit_existing) {
+                    try self.queue.push(.created, try self.allocator.dupe(u8, child_rel), null);
+                }
             }
             if (entry.kind != .directory or !self.recursive) continue;
             try self.addWatchTree(child_abs, child_rel, emit_existing, depth + 1);

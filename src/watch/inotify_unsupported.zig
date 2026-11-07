@@ -10,6 +10,7 @@ pub const Config = struct {
     max_queue: usize = 1024,
     coalesce: bool = true,
     rescan_max_entries: usize = 65536,
+    extensions: []const []const u8 = &.{},
 };
 
 pub const Inotify = struct {

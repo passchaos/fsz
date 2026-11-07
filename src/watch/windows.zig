@@ -36,6 +36,9 @@ pub const Config = struct {
     max_queue: usize = 1024,
     coalesce: bool = true,
     rescan_max_entries: usize = 65536,
+    /// Only snapshot and deliver file events whose path ends with one of these
+    /// suffixes. Directories are always included. The slice is borrowed.
+    extensions: []const []const u8 = &.{},
 };
 
 /// Bound for the snapshot-only walk performed at init and after directory
@@ -50,6 +53,7 @@ pub const WindowsWatcher = struct {
     /// Basename filter when the path passed to `init` was a file.
     file_filter: ?[]u8,
     recursive: bool,
+    extensions: []const []const u8,
     queue: event.Queue,
     /// Last known relative paths and kinds, used by `rescan`.
     snapshot: std.StringHashMap(Io.File.Kind),
@@ -128,6 +132,7 @@ pub const WindowsWatcher = struct {
             .root_abs = root_abs,
             .file_filter = file_filter,
             .recursive = config.recursive and is_dir,
+            .extensions = config.extensions,
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .snapshot = .init(allocator),
             .rescan_max_entries = @max(config.rescan_max_entries, 1),
@@ -408,7 +413,11 @@ pub const WindowsWatcher = struct {
 
             const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
             defer self.allocator.free(child_rel);
-            try self.putSnapshot(child_rel, entry.kind);
+            if (entry.kind == .directory or
+                mapping.fileMatches(self.file_filter, self.extensions, entry.name))
+            {
+                try self.putSnapshot(child_rel, entry.kind);
+            }
 
             if (entry.kind != .directory or !self.recursive) continue;
             const child_abs = try path.join(self.allocator, &.{ abs_dir, entry.name });
@@ -431,12 +440,18 @@ pub const WindowsWatcher = struct {
                 return;
             },
             else => {
-                try self.putSnapshot(name, .file);
+                if (mapping.fileMatches(self.file_filter, self.extensions, name)) {
+                    try self.putSnapshot(name, .file);
+                }
                 return;
             },
         };
 
-        try self.putSnapshot(name, st.kind);
+        if (st.kind == .directory or
+            mapping.fileMatches(self.file_filter, self.extensions, name))
+        {
+            try self.putSnapshot(name, st.kind);
+        }
         if (recurse and st.kind == .directory and self.recursive) {
             try self.snapshotTree(abs, name, 0);
         }

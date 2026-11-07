@@ -115,6 +115,7 @@ fn initPoll(
         .coalesce = options.coalesce,
         .poll_interval_ns = options.poll_interval_ns,
         .rescan_max_entries = options.rescan_max_entries,
+        .extensions = options.extensions,
     });
 }
 
@@ -129,6 +130,7 @@ fn initInotify(
         .max_queue = options.max_queue,
         .coalesce = options.coalesce,
         .rescan_max_entries = options.rescan_max_entries,
+        .extensions = options.extensions,
     });
 }
 
@@ -161,6 +163,7 @@ fn initWindows(
         .max_queue = options.max_queue,
         .coalesce = options.coalesce,
         .rescan_max_entries = options.rescan_max_entries,
+        .extensions = options.extensions,
     });
 }
 

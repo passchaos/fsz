@@ -101,7 +101,9 @@ steps over one giant file.
   synthesizes created/deleted events from a bounded snapshot; it is not a
   journal. `debounce_ns` is leading-edge per path; `kinds` is a false-by-default
   bitmask with `.all` as the default; `extensions` is a borrowed suffix slice.
-  Overflow markers bypass both kind and suffix filters. Native watcher
+  Native backends apply the suffix filter before queueing file events and keep
+  snapshots aligned; directories always pass. Overflow markers bypass both kind
+  and suffix filters. Native watcher
   snapshots are seeded from the existing tree at `init` and refreshed for
   moved/renamed directories, so `rescan()` does not report pre-existing paths
   as created. `Backend.auto` selects inotify/kqueue/ReadDirectoryChangesW/

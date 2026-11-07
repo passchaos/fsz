@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const mapping = @import("mapping.zig");
 const walk = @import("../walk.zig");
 
 pub fn rescan(self: anytype) !void {
@@ -77,7 +78,7 @@ pub fn rescan(self: anytype) !void {
                 self.queue.notifyOverflow();
                 return;
             }
-            if (!accepted(self, entry.path)) continue;
+            if (!accepted(self, entry.path, entry.kind)) continue;
 
             if (self.snapshot.getEntry(entry.path)) |old_entry| {
                 // Reuse the old key instead of allocating a duplicate.
@@ -162,9 +163,12 @@ pub fn rescan(self: anytype) !void {
     }
 }
 
-fn accepted(self: anytype, rel: []const u8) bool {
-    if (self.file_filter) |filter| return std.mem.eql(u8, rel, filter);
-    return true;
+fn accepted(self: anytype, rel: []const u8, kind: Io.File.Kind) bool {
+    if (kind == .directory) {
+        if (self.file_filter) |filter| return std.mem.eql(u8, rel, filter);
+        return true;
+    }
+    return mapping.fileMatches(self.file_filter, self.extensions, rel);
 }
 
 fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
