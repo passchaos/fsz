@@ -144,6 +144,62 @@ test "inotify queue overflow emits overflow event" {
     try testing.expect(found);
 }
 
+test "inotify initial snapshot covers pre-existing tree" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.txt", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested.txt", .data = "y" });
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    var w = inotify.Inotify.init(testing.allocator, io, path_buf[0..n], .{}) catch |err| switch (err) {
+        error.Unsupported, error.SystemResources, error.SystemFdQuotaExceeded, error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    defer w.deinit();
+
+    try testing.expect(w.snapshot.contains("existing.txt"));
+    try testing.expect(w.snapshot.contains("sub"));
+    try testing.expect(w.snapshot.contains("sub/nested.txt"));
+
+    try w.rescan();
+
+    // A rescan immediately after init must not report the pre-existing tree
+    // as newly created.
+    const deadline = nowNs(io) + 300 * std.time.ns_per_ms;
+    while (nowNs(io) < deadline) {
+        const remaining: u64 = @intCast(deadline - nowNs(io));
+        if (try w.next(remaining)) |ev| {
+            var e = ev;
+            defer e.deinit(testing.allocator);
+            try testing.expect(e.kind != .created);
+        } else break;
+    }
+}
+
+test "inotify directory rename snapshots the moved subtree" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/child.txt", .data = "x" });
+
+    var w = try openInotify(&tmp, true);
+    defer w.deinit();
+
+    try tmp.dir.rename("dir", tmp.dir, "dir2", io);
+    try expectEvent(&w, .renamed, "dir2", 5 * std.time.ns_per_s);
+
+    try testing.expect(w.snapshot.contains("dir2/child.txt"));
+    try testing.expect(!w.snapshot.contains("dir/child.txt"));
+}
+
 test "inotify rescan synthesizes missed created and deleted paths" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

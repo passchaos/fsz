@@ -101,6 +101,11 @@ pub const Inotify = struct {
 
         try self.putSnapshot("", .directory);
         try self.addWatchTree(self.root_abs, "", false, 0);
+        if (self.file_filter) |filter| {
+            // File watches return before walking the parent directory, so the
+            // watched file itself must be added to the initial snapshot.
+            try self.putSnapshot(filter, st.kind);
+        }
         return self;
     }
 
@@ -277,7 +282,9 @@ pub const Inotify = struct {
             if (ev.mask & linux.IN.ISDIR != 0) {
                 const abs = try path.join(self.allocator, &.{ self.root_abs, new_rel });
                 defer self.allocator.free(abs);
-                self.addWatchTree(abs, new_rel, false, 0) catch {};
+                // A directory moved in from outside the watched tree is new
+                // to this watcher, so report its existing children as created.
+                self.addWatchTree(abs, new_rel, true, 0) catch {};
             }
             try self.queue.push(.created, new_rel, null);
             return;
@@ -334,7 +341,9 @@ pub const Inotify = struct {
     ) !void {
         if (depth > max_watch_depth) return;
         try self.addWatch(abs_dir, rel_dir);
-        if (!self.recursive) return;
+        // File watches only need the parent watch; `init` records the watched
+        // file itself in the snapshot without scanning its siblings.
+        if (!self.recursive and self.file_filter != null) return;
 
         var dir = Io.Dir.cwd().openDir(self.io, abs_dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir, error.SymLinkLoop => return,
@@ -344,14 +353,19 @@ pub const Inotify = struct {
 
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
+            if (!self.nameAccepted(entry.name)) continue;
             const child_abs = try path.join(self.allocator, &.{ abs_dir, entry.name });
             defer self.allocator.free(child_abs);
             const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
             defer self.allocator.free(child_rel);
+            // Snapshot every discovered path even when no event is emitted.
+            // This keeps `rescan` accurate for the initial tree, file watches,
+            // and directories moved into the watched tree.
+            try self.putSnapshot(child_rel, entry.kind);
             if (emit_existing) {
                 try self.queue.push(.created, try self.allocator.dupe(u8, child_rel), null);
             }
-            if (entry.kind != .directory) continue;
+            if (entry.kind != .directory or !self.recursive) continue;
             try self.addWatchTree(child_abs, child_rel, emit_existing, depth + 1);
         }
     }

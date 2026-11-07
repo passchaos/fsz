@@ -381,8 +381,11 @@ pub const Kqueue = struct {
             const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
             defer self.allocator.free(child_rel);
 
+            // Snapshot every discovered path even when no event is emitted.
+            // This keeps `rescan` and `refreshDir` accurate for the initial
+            // tree and for directories moved into the watched tree.
+            try self.putSnapshot(child_rel, entry.kind);
             if (emit_existing) {
-                try self.putSnapshot(child_rel, entry.kind);
                 try self.queue.push(.created, try self.allocator.dupe(u8, child_rel), null);
             }
 

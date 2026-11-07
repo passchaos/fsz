@@ -204,7 +204,10 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
 - `rescan()` is a bounded recovery aid, not a journal. It reports created and
   deleted paths (renames appear as delete + create) and is limited by
   `rescan_max_entries` (default 65536); exceeding the limit emits another
-  overflow event instead of updating the snapshot.
+  overflow event instead of updating the snapshot. The snapshot is seeded from
+  the existing tree at `init`, so an immediate `rescan()` does not report
+  pre-existing paths as created. A directory moved or renamed into the watched
+  tree has its existing subtree added to the snapshot as well.
 - Adjacent duplicate events are coalesced by default.
 - `debounce_ns` coalesces events for the same path: the first event is
   delivered and later events for that path inside the window are dropped. The

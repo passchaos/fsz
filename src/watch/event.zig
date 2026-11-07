@@ -77,10 +77,16 @@ pub const Queue = struct {
         }
 
         if (self.items.items.len >= self.max) {
-            self.allocator.free(path);
-            if (old_path) |old| self.allocator.free(old);
-            self.overflow_pending = true;
-            return;
+            // `items` includes entries before `head` that the caller already
+            // popped. Reclaim those slots before declaring overflow; otherwise
+            // the queue shrinks permanently as events are consumed.
+            self.compact();
+            if (self.items.items.len >= self.max) {
+                self.allocator.free(path);
+                if (old_path) |old| self.allocator.free(old);
+                self.overflow_pending = true;
+                return;
+            }
         }
 
         self.items.append(self.allocator, .{
@@ -92,6 +98,22 @@ pub const Queue = struct {
             if (old_path) |old| self.allocator.free(old);
             return err;
         };
+    }
+
+    /// Moves live entries to the front and resets `head`. Called only when the
+    /// backing list is at capacity and consumed slots may be reclaimed.
+    fn compact(self: *Queue) void {
+        if (self.head == 0) return;
+        const remaining = self.items.items.len - self.head;
+        if (remaining > 0) {
+            std.mem.copyForwards(
+                Event,
+                self.items.items[0..remaining],
+                self.items.items[self.head..],
+            );
+        }
+        self.items.shrinkRetainingCapacity(remaining);
+        self.head = 0;
     }
 
     /// Returns the next owned event. The caller must call `Event.deinit`.
@@ -184,4 +206,46 @@ test "rename event keeps old path" {
     try testing.expectEqual(Kind.renamed, ev.kind);
     try testing.expectEqualStrings("new", ev.path);
     try testing.expectEqualStrings("old", ev.old_path.?);
+}
+
+test "queue reclaims consumed slots before overflowing" {
+    var q = Queue.init(testing.allocator, 2, false);
+    defer q.deinit();
+
+    try q.push(.created, try testing.allocator.dupe(u8, "a"), null);
+    try q.push(.created, try testing.allocator.dupe(u8, "b"), null);
+
+    var a = q.pop().?;
+    a.deinit(testing.allocator);
+
+    // Only "b" is live, so "c" must fit without an overflow marker.
+    try q.push(.created, try testing.allocator.dupe(u8, "c"), null);
+    try testing.expectEqual(@as(usize, 2), q.count());
+    try testing.expect(!q.overflow_pending);
+
+    var b = q.pop().?;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqualStrings("b", b.path);
+
+    var c = q.pop().?;
+    defer c.deinit(testing.allocator);
+    try testing.expectEqualStrings("c", c.path);
+
+    try testing.expect(q.pop() == null);
+}
+
+test "queue reuses a single consumed slot" {
+    var q = Queue.init(testing.allocator, 1, false);
+    defer q.deinit();
+
+    try q.push(.created, try testing.allocator.dupe(u8, "a"), null);
+    var a = q.pop().?;
+    a.deinit(testing.allocator);
+
+    try q.push(.created, try testing.allocator.dupe(u8, "b"), null);
+    try testing.expect(!q.overflow_pending);
+
+    var b = q.pop().?;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqualStrings("b", b.path);
 }

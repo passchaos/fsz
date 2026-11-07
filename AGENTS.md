@@ -99,10 +99,13 @@ steps over one giant file.
   synthesizes created/deleted events from a bounded snapshot; it is not a
   journal. `debounce_ns` is leading-edge per path; `kinds` is a false-by-default
   bitmask with `.all` as the default; `extensions` is a borrowed suffix slice.
-  Overflow markers bypass both kind and suffix filters. `Backend.auto` selects
-  inotify/kqueue/ReadDirectoryChangesW/polling by target; explicit foreign
-  backends return `error.Unsupported`. kqueue reports renames as delete +
-  create; Windows pairs `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both arrive.
+  Overflow markers bypass both kind and suffix filters. Native watcher
+  snapshots are seeded from the existing tree at `init` and refreshed for
+  moved/renamed directories, so `rescan()` does not report pre-existing paths
+  as created. `Backend.auto` selects inotify/kqueue/ReadDirectoryChangesW/
+  polling by target; explicit foreign backends return `error.Unsupported`.
+  kqueue reports renames as delete + create; Windows pairs
+  `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both arrive.
 - `lock.Wait` uses `@"try"` because `try` is a Zig keyword. `.timeout` is only
   valid with `acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified`.
   Linux uses OFD fcntl locks, macOS/BSD use `flock`, and Windows uses

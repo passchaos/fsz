@@ -37,6 +37,10 @@ pub const Config = struct {
     rescan_max_entries: usize = 65536,
 };
 
+/// Bound for the snapshot-only walk performed at init and after directory
+/// renames. Mirrors the native watcher depth limits.
+const max_snapshot_depth: usize = 256;
+
 pub const WindowsWatcher = struct {
     allocator: Allocator,
     io: Io,
@@ -135,6 +139,10 @@ pub const WindowsWatcher = struct {
         errdefer self.deinit();
 
         try self.putSnapshot("", .directory);
+        // ReadDirectoryChangesW only reports future changes, so seed the
+        // snapshot with the current tree. Without this, `rescan` would report
+        // every pre-existing path as newly created.
+        try self.snapshotTree(self.root_abs, "", 0);
         return self;
     }
 
@@ -295,6 +303,7 @@ pub const WindowsWatcher = struct {
                 // The new name is filtered out; report the old name as deleted.
                 if (self.pending_old) |old| {
                     self.pending_old = null;
+                    self.removeSnapshotTree(old);
                     try self.queue.push(.deleted, old, null);
                 }
             }
@@ -303,7 +312,7 @@ pub const WindowsWatcher = struct {
 
         switch (kind) {
             .created => {
-                try self.putSnapshot(name, .file);
+                try self.snapshotName(name, true);
                 try self.queue.push(.created, try self.allocator.dupe(u8, name), null);
             },
             .deleted => {
@@ -311,19 +320,19 @@ pub const WindowsWatcher = struct {
                 try self.queue.push(.deleted, try self.allocator.dupe(u8, name), null);
             },
             .modified => {
-                try self.putSnapshot(name, .file);
+                try self.snapshotName(name, false);
                 try self.queue.push(.modified, try self.allocator.dupe(u8, name), null);
             },
             .renamed => {
                 if (self.pending_old) |old| {
                     self.pending_old = null;
                     self.removeSnapshotTree(old);
-                    try self.putSnapshot(name, .file);
+                    try self.snapshotName(name, true);
                     try self.queue.push(.renamed, try self.allocator.dupe(u8, name), old);
                 } else {
                     // The old half was lost (for example across a buffer
                     // boundary); degrade to a creation.
-                    try self.putSnapshot(name, .file);
+                    try self.snapshotName(name, true);
                     try self.queue.push(.created, try self.allocator.dupe(u8, name), null);
                 }
             },
@@ -336,6 +345,7 @@ pub const WindowsWatcher = struct {
     fn flushPendingOld(self: *WindowsWatcher) !void {
         if (self.pending_old) |old| {
             self.pending_old = null;
+            self.removeSnapshotTree(old);
             try self.queue.push(.deleted, old, null);
         }
     }
@@ -372,6 +382,63 @@ pub const WindowsWatcher = struct {
     pub fn removeWatchTree(self: *WindowsWatcher, rel_prefix: []const u8) !void {
         _ = self;
         _ = rel_prefix;
+    }
+
+    /// Walks `abs_dir` and records every accepted descendant in the snapshot
+    /// without emitting events. Used at init and after a directory rename so
+    /// `rescan` does not report pre-existing paths as newly created.
+    fn snapshotTree(
+        self: *WindowsWatcher,
+        abs_dir: []const u8,
+        rel_dir: []const u8,
+        depth: usize,
+    ) !void {
+        if (depth > max_snapshot_depth) return;
+
+        var dir = Io.Dir.cwd().openDir(self.io, abs_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.AccessDenied => return,
+            else => return err,
+        };
+        defer dir.close(self.io);
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (!self.nameAccepted(entry.name)) continue;
+
+            const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
+            defer self.allocator.free(child_rel);
+            try self.putSnapshot(child_rel, entry.kind);
+
+            if (entry.kind != .directory or !self.recursive) continue;
+            const child_abs = try path.join(self.allocator, &.{ abs_dir, entry.name });
+            defer self.allocator.free(child_abs);
+            try self.snapshotTree(child_abs, child_rel, depth + 1);
+        }
+    }
+
+    /// Updates the snapshot for `name` after a create/modify/rename. Directory
+    /// entries are recorded with their real kind; when `recurse` is true the
+    /// whole subtree is snapshotted so a moved-in directory is not reported as
+    /// a set of new files by a later `rescan`.
+    fn snapshotName(self: *WindowsWatcher, name: []const u8, recurse: bool) !void {
+        const abs = try path.join(self.allocator, &.{ self.root_abs, name });
+        defer self.allocator.free(abs);
+
+        const st = Io.Dir.cwd().statFile(self.io, abs, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                self.removeSnapshotTree(name);
+                return;
+            },
+            else => {
+                try self.putSnapshot(name, .file);
+                return;
+            },
+        };
+
+        try self.putSnapshot(name, st.kind);
+        if (recurse and st.kind == .directory and self.recursive) {
+            try self.snapshotTree(abs, name, 0);
+        }
     }
 
     fn putSnapshot(self: *WindowsWatcher, rel: []const u8, kind: Io.File.Kind) !void {
