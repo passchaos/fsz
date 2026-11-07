@@ -92,11 +92,41 @@ pub const windows_action = struct {
     }
 };
 
+/// Returns whether a file should receive a per-file kqueue watch.
+///
+/// `file_filter` is the basename of a single-file watch; `extensions` is the
+/// optional suffix filter. Directories are always watched by the backend and
+/// do not go through this helper.
+pub fn fileMatches(
+    file_filter: ?[]const u8,
+    extensions: []const []const u8,
+    name: []const u8,
+) bool {
+    if (file_filter) |filter| {
+        if (!std.mem.eql(u8, name, filter)) return false;
+    }
+    if (extensions.len == 0) return true;
+    for (extensions) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Tests (run on every host, including Linux)
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "file filter and extension matching" {
+    try testing.expect(fileMatches(null, &.{}, "a.txt"));
+    try testing.expect(fileMatches(null, &.{".zig"}, "a.zig"));
+    try testing.expect(!fileMatches(null, &.{".zig"}, "a.txt"));
+    try testing.expect(fileMatches("a.txt", &.{}, "a.txt"));
+    try testing.expect(!fileMatches("a.txt", &.{}, "b.txt"));
+    try testing.expect(fileMatches("a.zig", &.{".zig"}, "a.zig"));
+    try testing.expect(!fileMatches("a.txt", &.{".zig"}, "a.txt"));
+}
 
 test "vnode action mapping" {
     const v = vnode;

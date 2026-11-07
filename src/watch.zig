@@ -143,6 +143,10 @@ fn initKqueue(
         .max_queue = options.max_queue,
         .coalesce = options.coalesce,
         .rescan_max_entries = options.rescan_max_entries,
+        // Per-file kqueue watches are only needed for modified events, and
+        // can be limited to the caller's suffix filter.
+        .watch_files = options.kinds.modified,
+        .extensions = options.extensions,
     });
 }
 

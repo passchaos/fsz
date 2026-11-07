@@ -35,6 +35,14 @@ pub const Config = struct {
     max_queue: usize = 1024,
     coalesce: bool = true,
     rescan_max_entries: usize = 65536,
+    /// Open per-file `EVFILT_VNODE` watches. Directory watches alone cannot
+    /// observe file content changes, so this is required for modified events.
+    /// Callers that only need created/deleted/renamed events can disable it to
+    /// avoid one fd per file.
+    watch_files: bool = true,
+    /// Only watch files whose path ends with one of these suffixes. An empty
+    /// slice watches every file. The slice is borrowed.
+    extensions: []const []const u8 = &.{},
 };
 
 const max_watch_depth: usize = 256;
@@ -74,6 +82,8 @@ pub const Kqueue = struct {
     /// Basename filter when the path passed to `init` was a file.
     file_filter: ?[]u8,
     recursive: bool,
+    watch_files: bool,
+    extensions: []const []const u8,
     queue: event.Queue,
     /// fd -> watch. Every watched directory and file owns one descriptor.
     watches: std.AutoHashMap(i32, Watch),
@@ -126,6 +136,8 @@ pub const Kqueue = struct {
             .root_abs = setup.root_abs,
             .file_filter = setup.file_filter,
             .recursive = config.recursive and is_dir,
+            .watch_files = config.watch_files,
+            .extensions = config.extensions,
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .watches = .init(allocator),
             .by_path = .init(allocator),
@@ -410,6 +422,8 @@ pub const Kqueue = struct {
     }
 
     fn addWatch(self: *Kqueue, abs_path: []const u8, rel: []const u8, kind: Io.File.Kind) !void {
+        if (kind != .directory and
+            (!self.watch_files or !self.fileAccepted(rel))) return;
         if (self.by_path.contains(rel)) return;
 
         var handle: WatchHandle = undefined;
@@ -459,6 +473,10 @@ pub const Kqueue = struct {
     pub fn nameAccepted(self: *const Kqueue, name: []const u8) bool {
         if (self.file_filter) |filter| return std.mem.eql(u8, name, filter);
         return true;
+    }
+
+    fn fileAccepted(self: *const Kqueue, name: []const u8) bool {
+        return mapping.fileMatches(self.file_filter, self.extensions, name);
     }
 
     fn putSnapshot(self: *Kqueue, rel: []const u8, kind: Io.File.Kind) !void {

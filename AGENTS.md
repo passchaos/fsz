@@ -105,8 +105,9 @@ steps over one giant file.
   moved/renamed directories, so `rescan()` does not report pre-existing paths
   as created. `Backend.auto` selects inotify/kqueue/ReadDirectoryChangesW/
   polling by target; explicit foreign backends return `error.Unsupported`.
-  kqueue reports renames as delete + create; Windows pairs
-  `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both arrive.
+  kqueue reports renames as delete + create; its per-file watches are opened
+  only when modified events are requested and the path matches `extensions`.
+  Windows pairs `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both arrive.
 - `lock.Wait` uses `@"try"` because `try` is a Zig keyword. `.timeout` is only
   valid with `acquireTimeout`; `acquire` returns `error.TimeoutNotSpecified`.
   Linux uses OFD fcntl locks, macOS/BSD use `flock`, and Windows uses

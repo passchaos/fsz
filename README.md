@@ -226,9 +226,12 @@ while (try watcher.next(1 * std.time.ns_per_s)) |ev| {
   every platform; `Backend.inotify`, `.kqueue`, and `.windows` return
   `error.Unsupported` on other targets.
 - Inotify watches directories recursively and adds watches for new
-  directories. kqueue watches the root and discovered directories and files
-  with `EVFILT_VNODE` (`NOTE_WRITE|NOTE_DELETE|NOTE_RENAME|NOTE_EXTEND|NOTE_ATTRIB`);
+  directories. kqueue watches the root and discovered directories with
+  `EVFILT_VNODE` (`NOTE_WRITE|NOTE_DELETE|NOTE_RENAME|NOTE_EXTEND|NOTE_ATTRIB`);
   directory changes trigger a one-level re-scan that adds/removes watches.
+  Per-file kqueue watches are opened only when `kinds.modified` is requested,
+  and `extensions` further limits them to matching files, reducing one-fd-per-
+  file pressure.
   Windows opens the directory with `FILE_LIST_DIRECTORY` and uses
   `ReadDirectoryChangesW` (`FILE_NOTIFY_INFORMATION` added/removed/modified and
   renamed old+new), with `bWatchSubtree` for recursive watching. None of the
@@ -424,7 +427,7 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 117 unit tests + 7 integration tests (124 total) in Debug,
+Current suite: 118 unit tests + 7 integration tests (125 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, `x86_64-linux-gnu`,
