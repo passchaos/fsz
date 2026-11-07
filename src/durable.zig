@@ -16,6 +16,17 @@ pub fn syncFile(file: Io.File, io: Io) SyncError!void {
     return file.sync(io);
 }
 
+/// Flushes file contents and the metadata required to retrieve them.
+///
+/// On POSIX this uses `fdatasync`, which avoids flushing unrelated metadata
+/// such as timestamps. Platforms without it fall back to `syncFile`.
+pub fn syncFileData(file: Io.File, io: Io) !void {
+    if (comptime @hasDecl(std.posix, "fdatasync") and builtin.os.tag != .windows) {
+        return std.posix.fdatasync(file.handle);
+    }
+    return syncFile(file, io);
+}
+
 /// Flushes directory metadata to stable storage.
 ///
 /// The directory is reopened as a read-only descriptor because some `Dir`
@@ -60,7 +71,7 @@ pub fn syncPath(io: Io, path: []const u8) !void {
 
 const testing = std.testing;
 
-test "sync file, dir, and path" {
+test "sync file, file data, dir, and path" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = testing.io;
@@ -71,6 +82,7 @@ test "sync file, dir, and path" {
         var f = try tmp.dir.openFile(io, "a.txt", .{ .mode = .read_write });
         defer f.close(io);
         try syncFile(f, io);
+        try syncFileData(f, io);
     }
 
     try syncDir(tmp.dir, io);

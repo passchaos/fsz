@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const durable = @import("../durable.zig");
 
 /// Creates `.<base>.fsz-tmp-<hex>` in `parent`, writes `bytes`, optionally
 /// syncs it, and returns the name as a slice into `name_buf`.
@@ -46,7 +47,7 @@ pub fn create(
             if (!complete) parent.deleteFile(io, temp_name) catch {};
         }
         try file.writeStreamingAll(io, bytes);
-        if (sync_data) try file.sync(io);
+        if (sync_data) try durable.syncFileData(file, io);
         complete = true;
         return temp_name;
     }

@@ -77,8 +77,9 @@ pub fn main(init: std.process.Init) !void {
 ### Atomic writes
 
 `writeFile` creates `.<basename>.fsz-tmp-<hex>` in the target directory,
-writes, optionally fsyncs the file, renames over the destination, and
-optionally fsyncs the directory. On any failure the temp file is removed.
+writes, optionally syncs the file data (`fdatasync` on POSIX, `fsync` on
+Windows), renames over the destination, and optionally fsyncs the directory.
+On any failure the temp file is removed.
 `writeFileAbsolute` is a convenience wrapper for absolute paths.
 
 `mode` is a `std.Io.File.Permissions`; on POSIX use `.fromMode(0o600)`.
@@ -113,7 +114,7 @@ const stats = try fsz.atomic.writeMany(alloc, dir, io, &specs, .{
 // stats.files, stats.backups, stats.bytes
 ```
 
-Phase 1 validates every path and target, then writes and fsyncs a temporary
+Phase 1 validates every path and target, then writes and syncs a temporary
 file in each target directory. Phase 2 moves existing targets to unique
 `.fsz-bak-*` names (when `backup_existing`) and renames every temporary file
 into place. If phase 1 fails, no target is touched and all temporary files
