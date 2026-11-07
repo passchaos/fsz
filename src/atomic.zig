@@ -9,6 +9,7 @@ const Io = std.Io;
 const path = @import("path.zig");
 const durable = @import("durable.zig");
 const batch = @import("atomic/batch.zig");
+const temp_writer = @import("atomic/temp_writer.zig");
 
 pub const FileSpec = batch.FileSpec;
 pub const BatchOptions = batch.BatchOptions;
@@ -127,37 +128,15 @@ fn createTempWithData(
     permissions: Io.File.Permissions,
     name_buf: *[Io.Dir.max_name_bytes + 64]u8,
 ) ![]const u8 {
-    var attempt: usize = 0;
-    while (attempt < 32) : (attempt += 1) {
-        var random_bytes: [8]u8 = undefined;
-        io.random(&random_bytes);
-        const random_value = std.mem.readInt(u64, &random_bytes, .little);
-        const temp_name = std.fmt.bufPrint(name_buf, ".{s}.fsz-tmp-{x}", .{
-            base,
-            random_value,
-        }) catch return error.NameTooLong;
-
-        const file = parent_dir.createFile(io, temp_name, .{
-            .read = true,
-            .truncate = true,
-            .exclusive = true,
-            .permissions = permissions,
-        }) catch |err| switch (err) {
-            error.PathAlreadyExists => continue,
-            else => return err,
-        };
-
-        var complete = false;
-        defer {
-            file.close(io);
-            if (!complete) parent_dir.deleteFile(io, temp_name) catch {};
-        }
-        try file.writeStreamingAll(io, bytes);
-        if (options.sync_data) try file.sync(io);
-        complete = true;
-        return temp_name;
-    }
-    return error.PathAlreadyExists;
+    return temp_writer.create(
+        parent_dir,
+        io,
+        base,
+        bytes,
+        options.sync_data,
+        permissions,
+        name_buf[0..],
+    );
 }
 
 fn handleRenameError(
