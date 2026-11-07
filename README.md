@@ -335,9 +335,10 @@ failing the copy; `CopyStats.xattrs` counts attributes written.
   drive letters (`C:\`), drive-relative paths (`C:foo`), UNC roots
   (`\\server\share`), both separators, and `..` clamping at absolute roots.
   These functions run identically on Linux and Windows hosts.
-- `glob.matchesWith(pattern, path, .{ .case_insensitive, .brace_expansion, .escape })`
+- `glob.matchesWith(pattern, path, .{ .case_insensitive, .brace_expansion, .escape, .max_steps })`
   adds `\*`/`\?`/`\[` escapes and nested `{a,b}` alternatives. Brace nesting is
-  bounded to 8 levels. `glob.matches` keeps the historical unescaped,
+  bounded to 8 levels, and `max_steps` (default 1,000,000; `0` disables) bounds
+  pathological backtracking. `glob.matches` keeps the historical unescaped,
   non-brace-expanding behavior.
 - `mmap.Map.openWindow(io, path, .{ .offset, .len, .writable })` maps a
   page-aligned subrange; `len == 0` means "to end of file".

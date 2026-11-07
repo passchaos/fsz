@@ -26,6 +26,9 @@ pub const MatchOptions = struct {
     /// Escape byte used before `*`, `?`, `[`, `{`, `}`, `,`, and `\`.
     /// Set to 0 to disable escape processing.
     escape: u8 = '\\',
+    /// Maximum recursive match steps before the match fails. This bounds
+    /// pathological backtracking; `0` disables the limit.
+    max_steps: usize = 1_000_000,
 };
 
 /// Maximum nesting depth of brace alternatives. Deeper `{` is literal.
@@ -50,7 +53,8 @@ pub fn matches(pattern: []const u8, path: []const u8) bool {
 /// order with ordinary backtracking.
 pub fn matchesWith(pattern: []const u8, path: []const u8, options: MatchOptions) bool {
     const initial = [_]Segment{.{ .pat = pattern, .pos = 0 }};
-    return matchSegments(&initial, path, 0, options, 0);
+    var steps = options.max_steps;
+    return matchSegments(&initial, path, 0, options, 0, &steps);
 }
 
 const Segment = struct {
@@ -64,7 +68,13 @@ fn matchSegments(
     si: usize,
     opts: MatchOptions,
     depth: usize,
+    steps: *usize,
 ) bool {
+    if (opts.max_steps != 0) {
+        if (steps.* == 0) return false;
+        steps.* -= 1;
+    }
+
     var first: usize = 0;
     while (first < segments.len and segments[first].pos >= segments[first].pat.len) {
         first += 1;
@@ -87,12 +97,12 @@ fn matchSegments(
             // `**/` may consume zero segments, including the slash.
             if (rest < p.len and p[rest] == '/') {
                 local[0].pos = rest + 1;
-                if (matchSegments(local[0..count], s, si, opts, depth)) return true;
+                if (matchSegments(local[0..count], s, si, opts, depth, steps)) return true;
             }
             local[0].pos = rest;
             var k = si;
             while (true) {
-                if (matchSegments(local[0..count], s, k, opts, depth)) return true;
+                if (matchSegments(local[0..count], s, k, opts, depth, steps)) return true;
                 if (k == s.len) break;
                 k += 1;
             }
@@ -102,7 +112,7 @@ fn matchSegments(
         local[0].pos = ppos + 1;
         var k = si;
         while (true) {
-            if (matchSegments(local[0..count], s, k, opts, depth)) return true;
+            if (matchSegments(local[0..count], s, k, opts, depth, steps)) return true;
             if (k == s.len or s[k] == '/') break;
             k += 1;
         }
@@ -112,7 +122,7 @@ fn matchSegments(
     if (c == '?') {
         if (si == s.len or s[si] == '/') return false;
         local[0].pos = ppos + 1;
-        return matchSegments(local[0..count], s, si + 1, opts, depth);
+        return matchSegments(local[0..count], s, si + 1, opts, depth, steps);
     }
 
     if (c == '[') {
@@ -121,11 +131,11 @@ fn matchSegments(
             const hit = classMatches(p, cls, s[si], opts);
             if (hit == cls.negated) return false;
             local[0].pos = cls.end;
-            return matchSegments(local[0..count], s, si + 1, opts, depth);
+            return matchSegments(local[0..count], s, si + 1, opts, depth, steps);
         }
         if (si == s.len or s[si] != '[') return false;
         local[0].pos = ppos + 1;
-        return matchSegments(local[0..count], s, si + 1, opts, depth);
+        return matchSegments(local[0..count], s, si + 1, opts, depth, steps);
     }
 
     if (c == '{' and opts.brace_expansion and depth < max_brace_depth) {
@@ -160,7 +170,7 @@ fn matchSegments(
                     next[n] = seg;
                     n += 1;
                 }
-                if (matchSegments(next[0..n], s, si, opts, depth + 1)) return true;
+                if (matchSegments(next[0..n], s, si, opts, depth + 1, steps)) return true;
 
                 if (j >= end) break;
                 alt_start = j + 1;
@@ -178,12 +188,12 @@ fn matchSegments(
         }
         if (si == s.len or !charEql(s[si], literal, opts)) return false;
         local[0].pos = ppos + advance;
-        return matchSegments(local[0..count], s, si + 1, opts, depth);
+        return matchSegments(local[0..count], s, si + 1, opts, depth, steps);
     }
 
     if (si == s.len or !charEql(s[si], c, opts)) return false;
     local[0].pos = ppos + 1;
-    return matchSegments(local[0..count], s, si + 1, opts, depth);
+    return matchSegments(local[0..count], s, si + 1, opts, depth, steps);
 }
 
 /// Returns the index of the `}` matching the `{` at `start`, or null when the
@@ -429,6 +439,13 @@ test "case insensitive option" {
     try expectMatchWith("[!a-z].TXT", "Q.txt", insensitive, false);
     try expectMatchWith("{Zig,ZON}", "zon", insensitive, true);
     try expectMatchWith("*.ZIG", "main.zig", .{ .case_insensitive = false }, false);
+}
+
+test "step budget bounds pathological backtracking" {
+    const pattern = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+    const path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try testing.expect(!matchesWith(pattern, path, .{ .max_steps = 100 }));
+    try testing.expect(matchesWith("*a", "a", .{ .max_steps = 100 }));
 }
 
 test "brace depth is bounded" {
