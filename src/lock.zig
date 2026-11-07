@@ -34,8 +34,12 @@ pub const Wait = enum {
     timeout,
 };
 
-/// Poll interval used by `acquireTimeout` while the lock is held elsewhere.
+/// Initial poll interval used by `acquireTimeout` while the lock is held
+/// elsewhere. The first few retries stay at this interval for low latency.
 pub const timeout_poll_interval_ns: u64 = std.time.ns_per_ms;
+
+/// Maximum backoff interval for long `acquireTimeout` waits.
+pub const timeout_poll_max_interval_ns: u64 = 32 * std.time.ns_per_ms;
 
 /// An owned lock. The lock is released by `release`/`deinit`; closing the
 /// descriptor also releases it at the kernel level.
@@ -124,16 +128,26 @@ fn acquireImpl(
         else
             start + @as(i96, @intCast(timeout_ns));
 
+        var sleep_ns: u64 = timeout_poll_interval_ns;
+        var fast_attempts: usize = 0;
         while (true) {
             if (try backend.tryLock(file, exclusive)) break;
             const now = nowNs(io);
-            var sleep_ns: u64 = timeout_poll_interval_ns;
+            var wait_ns = sleep_ns;
             if (deadline) |d| {
                 if (now >= d) return error.WouldBlock;
                 const remaining: u64 = @intCast(d - now);
-                if (remaining < sleep_ns) sleep_ns = remaining;
+                if (remaining < wait_ns) wait_ns = remaining;
             }
-            try Io.sleep(io, .{ .nanoseconds = sleep_ns }, .awake);
+            try Io.sleep(io, .{ .nanoseconds = wait_ns }, .awake);
+
+            // Keep the first few retries responsive, then back off so a long
+            // wait does not wake the thread every millisecond.
+            if (fast_attempts < 8) {
+                fast_attempts += 1;
+            } else {
+                sleep_ns = @min(sleep_ns * 2, timeout_poll_max_interval_ns);
+            }
         }
     }
 

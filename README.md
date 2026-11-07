@@ -269,9 +269,10 @@ Linux uses open-file-description `F_OFD_SETLK`/`F_OFD_SETLKW` on a whole file.
 macOS/BSD use `flock` with `LOCK_SH`/`LOCK_EX`/`LOCK_NB`; Windows uses
 `LockFileEx`/`UnlockFileEx` over the whole-file range. Missing lock files are
 created but never truncated. `@"try"` returns `error.WouldBlock` when the lock
-is held. `acquireTimeout` retries every millisecond and returns
-`error.WouldBlock` at the deadline; a timeout of 0 is a single non-blocking
-attempt. The `.timeout` value of `Wait` is only valid with `acquireTimeout`;
+is held. `acquireTimeout` retries at a 1ms initial interval, backing off to a
+32ms cap for long waits, and returns `error.WouldBlock` at the deadline; a
+timeout of 0 is a single non-blocking attempt. The `.timeout` value of `Wait`
+is only valid with `acquireTimeout`;
 `acquire` returns `error.TimeoutNotSpecified` for it. `release` is idempotent
 on every backend. Platforms without an implementation return
 `error.Unsupported`.
