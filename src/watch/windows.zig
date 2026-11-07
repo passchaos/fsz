@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const windows = std.os.windows;
+const common = @import("common.zig");
 const event = @import("event.zig");
 const mapping = @import("mapping.zig");
 const path = @import("../path.zig");
@@ -75,26 +76,11 @@ pub const WindowsWatcher = struct {
         path_str: []const u8,
         config: Config,
     ) !WindowsWatcher {
-        const cwd = Io.Dir.cwd();
-        const abs_z = try cwd.realPathFileAlloc(io, path_str, allocator);
-        defer allocator.free(abs_z);
-        const st = try cwd.statFile(io, path_str, .{});
-
-        const is_dir = st.kind == .directory;
-        const root_abs = if (is_dir)
-            try allocator.dupe(u8, abs_z)
-        else
-            try allocator.dupe(u8, path.dirname(abs_z));
-        errdefer allocator.free(root_abs);
-
-        const file_filter: ?[]u8 = if (is_dir)
-            null
-        else
-            try allocator.dupe(u8, path.basename(abs_z));
-        errdefer if (file_filter) |f| allocator.free(f);
-
         const setup = blk: {
-            const wide = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, root_abs);
+            var root = try common.resolveRoot(allocator, io, path_str);
+            errdefer root.deinit(allocator);
+
+            const wide = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, root.abs);
             defer allocator.free(wide);
 
             const dir_handle = sys.CreateFileW(
@@ -124,15 +110,19 @@ pub const WindowsWatcher = struct {
             ) orelse return error.SystemResources;
             errdefer windows.CloseHandle(event_handle);
 
-            break :blk .{ .dir_handle = dir_handle, .event_handle = event_handle };
+            break :blk .{
+                .root = root,
+                .dir_handle = dir_handle,
+                .event_handle = event_handle,
+            };
         };
 
         var self: WindowsWatcher = .{
             .allocator = allocator,
             .io = io,
-            .root_abs = root_abs,
-            .file_filter = file_filter,
-            .recursive = config.recursive and is_dir,
+            .root_abs = setup.root.abs,
+            .file_filter = setup.root.file_filter,
+            .recursive = config.recursive and setup.root.isDir(),
             .extensions = config.extensions,
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .snapshot = .init(allocator),
@@ -185,23 +175,18 @@ pub const WindowsWatcher = struct {
     pub fn next(self: *WindowsWatcher, timeout_ns: u64) !?event.Event {
         if (self.queue.pop()) |ev| return ev;
 
-        const start = nowNs(self.io);
-        const deadline: ?i96 = if (timeout_ns == std.math.maxInt(u64))
-            null
-        else
-            start + @as(i96, @intCast(timeout_ns));
+        const deadline = common.Deadline.init(self.io, timeout_ns);
 
         while (true) {
             if (self.queue.pop()) |ev| return ev;
 
             if (!self.pending) try self.startRead();
 
-            const now = nowNs(self.io);
             var wait_ms: windows.DWORD = sys.INFINITE;
-            if (deadline) |d| {
-                if (now >= d) return null;
-                const remaining: u64 = @intCast(d - now);
-                const rounded = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+            if (deadline.remainingNs(self.io)) |remaining| {
+                if (remaining == 0) return null;
+                const rounded = remaining / std.time.ns_per_ms +
+                    @intFromBool(remaining % std.time.ns_per_ms != 0);
                 wait_ms = @intCast(@min(rounded, @as(u64, sys.INFINITE - 1)));
             }
 
@@ -470,10 +455,6 @@ pub const WindowsWatcher = struct {
         snapshot_mod.clear(&self.snapshot, self.allocator);
     }
 };
-
-fn nowNs(io: Io) i96 {
-    return Io.Timestamp.now(io, .awake).nanoseconds;
-}
 
 // ---------------------------------------------------------------------------
 // Tests (compile-verified only on this Linux host; run on Windows)

@@ -10,6 +10,7 @@
         "src",
         "test",
         "bench",
+        "docs",
         "README.md",
         "AGENTS.md",
         ".gitignore",

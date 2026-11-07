@@ -14,9 +14,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const common = @import("common.zig");
 const event = @import("event.zig");
 const mapping = @import("mapping.zig");
-const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
 const snapshot_mod = @import("snapshot.zig");
 const types = @import("../walk/types.zig");
@@ -100,43 +100,24 @@ pub const Kqueue = struct {
         path_str: []const u8,
         config: Config,
     ) !Kqueue {
-        const cwd = Io.Dir.cwd();
-        const abs_z = try cwd.realPathFileAlloc(io, path_str, allocator);
-        defer allocator.free(abs_z);
-        const st = try cwd.statFile(io, path_str, .{});
-
-        const is_dir = st.kind == .directory;
         const setup = blk: {
-            const root_abs = if (is_dir)
-                try allocator.dupe(u8, abs_z)
-            else
-                try allocator.dupe(u8, path.dirname(abs_z));
-            errdefer allocator.free(root_abs);
+            var root = try common.resolveRoot(allocator, io, path_str);
+            errdefer root.deinit(allocator);
 
-            const file_filter: ?[]u8 = if (is_dir)
-                null
-            else
-                try allocator.dupe(u8, path.basename(abs_z));
-            errdefer if (file_filter) |f| allocator.free(f);
-
-            const rc = sys.openQueue() catch |err| switch (err) {
+            const kq_fd = sys.openQueue() catch |err| switch (err) {
                 error.SystemFdQuotaExceeded, error.SystemResources => return err,
                 else => return error.Unsupported,
             };
-            break :blk .{
-                .root_abs = root_abs,
-                .file_filter = file_filter,
-                .kq_fd = rc,
-            };
+            break :blk .{ .root = root, .kq_fd = kq_fd };
         };
 
         var self: Kqueue = .{
             .allocator = allocator,
             .io = io,
             .kq_fd = setup.kq_fd,
-            .root_abs = setup.root_abs,
-            .file_filter = setup.file_filter,
-            .recursive = config.recursive and is_dir,
+            .root_abs = setup.root.abs,
+            .file_filter = setup.root.file_filter,
+            .recursive = config.recursive and setup.root.isDir(),
             .watch_files = config.watch_files,
             .extensions = config.extensions,
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
@@ -181,20 +162,15 @@ pub const Kqueue = struct {
     pub fn next(self: *Kqueue, timeout_ns: u64) !?event.Event {
         if (self.queue.pop()) |ev| return ev;
 
-        const start = nowNs(self.io);
-        const deadline: ?i96 = if (timeout_ns == std.math.maxInt(u64))
-            null
-        else
-            start + @as(i96, @intCast(timeout_ns));
+        const deadline = common.Deadline.init(self.io, timeout_ns);
 
         while (true) {
             if (self.queue.pop()) |ev| return ev;
 
-            const now = nowNs(self.io);
             var wait_ns: i96 = std.math.maxInt(i96);
-            if (deadline) |d| {
-                if (now >= d) return null;
-                wait_ns = d - now;
+            if (deadline.remainingNs(self.io)) |remaining| {
+                if (remaining == 0) return null;
+                wait_ns = @intCast(remaining);
             }
 
             var timeout_ts: std.posix.timespec = undefined;
@@ -215,9 +191,7 @@ pub const Kqueue = struct {
                 else => return err,
             };
             if (n == 0) {
-                if (deadline) |d| {
-                    if (nowNs(self.io) >= d) return null;
-                }
+                if (deadline.expired(self.io)) return null;
                 continue;
             }
             for (events[0..n]) |ev| try self.processEvent(&ev);
@@ -337,12 +311,12 @@ pub const Kqueue = struct {
 
         var old_it = self.snapshot.keyIterator();
         while (old_it.next()) |key| {
-            if (!isDirectChild(key.*, rel)) continue;
+            if (!common.isDirectChild(key.*, rel)) continue;
             if (!current.contains(key.*)) try deleted.append(self.allocator, key.*);
         }
 
-        std.mem.sort([]const u8, deleted.items, {}, lessThanStr);
-        std.mem.sort([]const u8, created.items, {}, lessThanStr);
+        std.mem.sort([]const u8, deleted.items, {}, common.lessThanPath);
+        std.mem.sort([]const u8, created.items, {}, common.lessThanPath);
 
         for (deleted.items) |child| {
             self.removeWatchTree(child) catch {};
@@ -501,7 +475,7 @@ pub const Kqueue = struct {
         while (it.next()) |key| {
             if (snapshot_mod.isUnder(key.*, rel)) try doomed.append(self.allocator, key.*);
         }
-        std.mem.sort([]const u8, doomed.items, {}, lessThanStr);
+        std.mem.sort([]const u8, doomed.items, {}, common.lessThanPath);
 
         for (doomed.items) |key| {
             if (self.snapshot.fetchRemove(key)) |entry| {
@@ -523,24 +497,6 @@ fn freeKindMap(allocator: Allocator, map: *std.StringHashMap(Io.File.Kind)) void
     map.deinit();
 }
 
-fn isDirectChild(rel: []const u8, parent: []const u8) bool {
-    if (parent.len == 0) {
-        return rel.len > 0 and std.mem.indexOfScalar(u8, rel, path.sep) == null;
-    }
-    if (rel.len <= parent.len + 1) return false;
-    if (!std.mem.startsWith(u8, rel, parent)) return false;
-    if (rel[parent.len] != path.sep) return false;
-    return std.mem.indexOfScalar(u8, rel[parent.len + 1 ..], path.sep) == null;
-}
-
-fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
-fn nowNs(io: Io) i96 {
-    return Io.Timestamp.now(io, .awake).nanoseconds;
-}
-
 // ---------------------------------------------------------------------------
 // Tests (compile-verified only on this Linux host; run on macOS/BSD)
 // ---------------------------------------------------------------------------
@@ -548,10 +504,10 @@ fn nowNs(io: Io) i96 {
 const testing = std.testing;
 
 test "kqueue path helpers" {
-    try testing.expect(isDirectChild("a.txt", ""));
-    try testing.expect(isDirectChild("sub/a.txt", "sub"));
-    try testing.expect(!isDirectChild("sub/deep/a.txt", "sub"));
-    try testing.expect(!isDirectChild("other/a.txt", "sub"));
+    try testing.expect(common.isDirectChild("a.txt", ""));
+    try testing.expect(common.isDirectChild("sub/a.txt", "sub"));
+    try testing.expect(!common.isDirectChild("sub/deep/a.txt", "sub"));
+    try testing.expect(!common.isDirectChild("other/a.txt", "sub"));
 
     try testing.expect(snapshot_mod.isUnder("sub/a.txt", "sub"));
     try testing.expect(snapshot_mod.isUnder("sub", "sub"));

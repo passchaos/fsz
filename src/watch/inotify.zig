@@ -11,9 +11,9 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const common = @import("common.zig");
 const event = @import("event.zig");
 const mapping = @import("mapping.zig");
-const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
 const snapshot_mod = @import("snapshot.zig");
 const types = @import("../walk/types.zig");
@@ -58,24 +58,9 @@ pub const Inotify = struct {
     pub fn init(allocator: Allocator, io: Io, path_str: []const u8, config: Config) !Inotify {
         if (comptime builtin.os.tag != .linux) return error.Unsupported;
 
-        const cwd = Io.Dir.cwd();
-        const abs_z = try cwd.realPathFileAlloc(io, path_str, allocator);
-        defer allocator.free(abs_z);
-        const st = try cwd.statFile(io, path_str, .{});
-
-        const is_dir = st.kind == .directory;
         const setup = blk: {
-            const root_abs = if (is_dir)
-                try allocator.dupe(u8, abs_z)
-            else
-                try allocator.dupe(u8, path.dirname(abs_z));
-            errdefer allocator.free(root_abs);
-
-            const file_filter: ?[]u8 = if (is_dir)
-                null
-            else
-                try allocator.dupe(u8, path.basename(abs_z));
-            errdefer if (file_filter) |f| allocator.free(f);
+            var root = try common.resolveRoot(allocator, io, path_str);
+            errdefer root.deinit(allocator);
 
             const rc = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
             switch (linux.errno(rc)) {
@@ -84,20 +69,16 @@ pub const Inotify = struct {
                 .NOMEM => return error.SystemResources,
                 else => return error.Unsupported,
             }
-            break :blk .{
-                .root_abs = root_abs,
-                .file_filter = file_filter,
-                .fd = @as(i32, @intCast(rc)),
-            };
+            break :blk .{ .root = root, .fd = @as(i32, @intCast(rc)) };
         };
 
         var self: Inotify = .{
             .allocator = allocator,
             .io = io,
             .fd = setup.fd,
-            .root_abs = setup.root_abs,
-            .file_filter = setup.file_filter,
-            .recursive = config.recursive and is_dir,
+            .root_abs = setup.root.abs,
+            .file_filter = setup.root.file_filter,
+            .recursive = config.recursive and setup.root.isDir(),
             .extensions = config.extensions,
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .watches = .init(allocator),
@@ -112,8 +93,8 @@ pub const Inotify = struct {
         if (self.file_filter) |filter| {
             // File watches return before walking the parent directory, so the
             // watched file itself must be added to the initial snapshot.
-            if (self.deliverEntry(filter, st.kind)) {
-                try self.putSnapshot(filter, st.kind);
+            if (self.deliverEntry(filter, setup.root.kind)) {
+                try self.putSnapshot(filter, setup.root.kind);
             }
         }
         return self;
@@ -150,22 +131,18 @@ pub const Inotify = struct {
     /// Waits up to `timeout_ns` for an event. `std.math.maxInt(u64)` waits
     /// indefinitely.
     pub fn next(self: *Inotify, timeout_ns: u64) !?event.Event {
-        const start = nowNs(self.io);
-        const deadline: ?i96 = if (timeout_ns == std.math.maxInt(u64))
-            null
-        else
-            start + @as(i96, @intCast(timeout_ns));
+        const deadline = common.Deadline.init(self.io, timeout_ns);
 
         while (true) {
             try self.drain();
             try self.expirePending();
             if (self.queue.pop()) |ev| return ev;
 
-            const now = nowNs(self.io);
+            const now = common.nowNs(self.io);
             var wait_ns: i96 = std.math.maxInt(i96);
-            if (deadline) |d| {
-                if (now >= d) return null;
-                wait_ns = d - now;
+            if (deadline.remainingNs(self.io)) |remaining| {
+                if (remaining == 0) return null;
+                wait_ns = @intCast(remaining);
             }
             if (self.nextPendingExpiry()) |expiry| {
                 const delta = expiry - now;
@@ -186,9 +163,7 @@ pub const Inotify = struct {
             }};
             const ready = try std.posix.poll(&fds, timeout_ms);
             if (ready == 0) {
-                if (deadline) |d| {
-                    if (nowNs(self.io) >= d) return null;
-                }
+                if (deadline.expired(self.io)) return null;
                 continue;
             }
             if (fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL) != 0) {
@@ -252,103 +227,155 @@ pub const Inotify = struct {
         }
 
         if (ev.mask & linux.IN.MOVED_FROM != 0) {
-            if (!self.nameAccepted(name)) return;
-            const old_rel = try types.joinRel(self.allocator, rel_dir, name);
-            errdefer self.allocator.free(old_rel);
-
-            if (ev.mask & linux.IN.ISDIR != 0) self.removeWatchTree(old_rel) catch {};
-            self.removeSnapshotTree(old_rel);
-
-            if (self.pending.fetchRemove(ev.cookie)) |old| self.allocator.free(old.value.old_path);
-            if (!self.deliverEvent(name, ev.mask)) return;
-            try self.pending.put(ev.cookie, .{
-                .old_path = old_rel,
-                .at_ns = nowNs(self.io),
-            });
-            return;
+            return self.handleMoveFrom(rel_dir, name, ev);
         }
-
         if (ev.mask & linux.IN.MOVED_TO != 0) {
-            const new_rel = try types.joinRel(self.allocator, rel_dir, name);
-            const deliver = self.nameAccepted(name) and self.deliverEvent(name, ev.mask);
-
-            if (self.pending.fetchRemove(ev.cookie)) |kv| {
-                const old_path = kv.value.old_path;
-                if (!deliver) {
-                    self.allocator.free(new_rel);
-                    try self.queue.push(.deleted, old_path, null);
-                    return;
-                }
-                try self.putSnapshot(new_rel, kindFromMask(ev.mask));
-                try self.queue.push(.renamed, new_rel, old_path);
-                if (ev.mask & linux.IN.ISDIR != 0) {
-                    const abs = try types.joinRel(self.allocator, self.root_abs, new_rel);
-                    defer self.allocator.free(abs);
-                    self.addWatchTree(abs, new_rel, false, 0) catch {};
-                }
-                return;
-            }
-
-            if (!deliver) {
-                self.allocator.free(new_rel);
-                return;
-            }
-            try self.putSnapshot(new_rel, kindFromMask(ev.mask));
-            if (ev.mask & linux.IN.ISDIR != 0) {
-                const abs = try types.joinRel(self.allocator, self.root_abs, new_rel);
-                defer self.allocator.free(abs);
-                // A directory moved in from outside the watched tree is new
-                // to this watcher, so report its existing children as created.
-                self.addWatchTree(abs, new_rel, true, 0) catch {};
-            }
-            try self.queue.push(.created, new_rel, null);
-            return;
+            return self.handleMoveTo(rel_dir, name, ev);
         }
-
         if (ev.mask & linux.IN.CREATE != 0) {
-            if (!self.nameAccepted(name)) return;
-            const rel = try types.joinRel(self.allocator, rel_dir, name);
-            if (!self.deliverEvent(name, ev.mask)) {
-                self.allocator.free(rel);
-                return;
-            }
-            try self.putSnapshot(rel, kindFromMask(ev.mask));
-            if (ev.mask & linux.IN.ISDIR != 0) {
-                const abs = try types.joinRel(self.allocator, self.root_abs, rel);
-                defer self.allocator.free(abs);
-                self.addWatchTree(abs, rel, true, 0) catch {};
-            }
-            try self.queue.push(.created, rel, null);
-            return;
+            return self.handleCreate(rel_dir, name, ev);
         }
-
         if (ev.mask & linux.IN.DELETE != 0) {
-            if (!self.nameAccepted(name)) return;
-            const rel = try types.joinRel(self.allocator, rel_dir, name);
-            self.removeSnapshotTree(rel);
-            if (!self.deliverEvent(name, ev.mask)) {
-                self.allocator.free(rel);
-                return;
-            }
-            try self.queue.push(.deleted, rel, null);
-            return;
+            return self.handleDelete(rel_dir, name, ev);
         }
-
         if (ev.mask & (linux.IN.MODIFY | linux.IN.ATTRIB | linux.IN.CLOSE_WRITE) != 0) {
-            if (!self.nameAccepted(name)) return;
-            if (!self.deliverEvent(name, ev.mask)) return;
-            try self.queue.push(.modified, try types.joinRel(self.allocator, rel_dir, name), null);
-            return;
+            return self.handleModify(rel_dir, name, ev);
         }
-
         if (ev.mask & (linux.IN.DELETE_SELF | linux.IN.MOVE_SELF) != 0) {
-            try self.queue.push(.deleted, try self.allocator.dupe(u8, ""), null);
-            return;
+            return self.queue.push(.deleted, try self.allocator.dupe(u8, ""), null);
         }
 
         if (self.nameAccepted(name) and self.deliverEvent(name, ev.mask)) {
             try self.queue.push(.other, try types.joinRel(self.allocator, rel_dir, name), null);
         }
+    }
+
+    /// Handles `IN_MOVED_FROM`. The move-out is held for the rename grace
+    /// period so a matching `IN_MOVED_TO` can turn it into one `renamed`
+    /// event; otherwise `expirePending` reports it as deleted.
+    fn handleMoveFrom(
+        self: *Inotify,
+        rel_dir: []const u8,
+        name: []const u8,
+        ev: *const linux.inotify_event,
+    ) !void {
+        if (!self.nameAccepted(name)) return;
+
+        const old_rel = try types.joinRel(self.allocator, rel_dir, name);
+        var owned = true;
+        defer if (owned) self.allocator.free(old_rel);
+
+        if (ev.mask & linux.IN.ISDIR != 0) self.removeWatchTree(old_rel) catch {};
+        self.removeSnapshotTree(old_rel);
+
+        if (self.pending.fetchRemove(ev.cookie)) |old| self.allocator.free(old.value.old_path);
+        if (!self.deliverEvent(name, ev.mask)) return;
+        try self.pending.put(ev.cookie, .{
+            .old_path = old_rel,
+            .at_ns = common.nowNs(self.io),
+        });
+        owned = false;
+    }
+
+    /// Handles `IN_MOVED_TO`, pairing it with a pending move-out when the
+    /// kernel delivered both halves of a rename.
+    fn handleMoveTo(
+        self: *Inotify,
+        rel_dir: []const u8,
+        name: []const u8,
+        ev: *const linux.inotify_event,
+    ) !void {
+        const new_rel = try types.joinRel(self.allocator, rel_dir, name);
+        var new_owned = true;
+        defer if (new_owned) self.allocator.free(new_rel);
+
+        const deliver = self.nameAccepted(name) and self.deliverEvent(name, ev.mask);
+
+        if (self.pending.fetchRemove(ev.cookie)) |kv| {
+            const old_path = kv.value.old_path;
+            var old_owned = true;
+            defer if (old_owned) self.allocator.free(old_path);
+
+            if (!deliver) {
+                old_owned = false;
+                try self.queue.push(.deleted, old_path, null);
+                return;
+            }
+            try self.putSnapshot(new_rel, kindFromMask(ev.mask));
+            new_owned = false;
+            old_owned = false;
+            try self.queue.push(.renamed, new_rel, old_path);
+            if (ev.mask & linux.IN.ISDIR != 0) {
+                const abs = try types.joinRel(self.allocator, self.root_abs, new_rel);
+                defer self.allocator.free(abs);
+                self.addWatchTree(abs, new_rel, false, 0) catch {};
+            }
+            return;
+        }
+
+        if (!deliver) return;
+        try self.putSnapshot(new_rel, kindFromMask(ev.mask));
+        if (ev.mask & linux.IN.ISDIR != 0) {
+            const abs = try types.joinRel(self.allocator, self.root_abs, new_rel);
+            defer self.allocator.free(abs);
+            // A directory moved in from outside the watched tree is new to
+            // this watcher, so report its existing children as created.
+            self.addWatchTree(abs, new_rel, true, 0) catch {};
+        }
+        new_owned = false;
+        try self.queue.push(.created, new_rel, null);
+    }
+
+    fn handleCreate(
+        self: *Inotify,
+        rel_dir: []const u8,
+        name: []const u8,
+        ev: *const linux.inotify_event,
+    ) !void {
+        if (!self.nameAccepted(name)) return;
+
+        const rel = try types.joinRel(self.allocator, rel_dir, name);
+        var owned = true;
+        defer if (owned) self.allocator.free(rel);
+
+        if (!self.deliverEvent(name, ev.mask)) return;
+        try self.putSnapshot(rel, kindFromMask(ev.mask));
+        if (ev.mask & linux.IN.ISDIR != 0) {
+            const abs = try types.joinRel(self.allocator, self.root_abs, rel);
+            defer self.allocator.free(abs);
+            self.addWatchTree(abs, rel, true, 0) catch {};
+        }
+        owned = false;
+        try self.queue.push(.created, rel, null);
+    }
+
+    fn handleDelete(
+        self: *Inotify,
+        rel_dir: []const u8,
+        name: []const u8,
+        ev: *const linux.inotify_event,
+    ) !void {
+        if (!self.nameAccepted(name)) return;
+
+        const rel = try types.joinRel(self.allocator, rel_dir, name);
+        var owned = true;
+        defer if (owned) self.allocator.free(rel);
+
+        self.removeSnapshotTree(rel);
+        if (!self.deliverEvent(name, ev.mask)) return;
+        owned = false;
+        try self.queue.push(.deleted, rel, null);
+    }
+
+    fn handleModify(
+        self: *Inotify,
+        rel_dir: []const u8,
+        name: []const u8,
+        ev: *const linux.inotify_event,
+    ) !void {
+        if (!self.nameAccepted(name)) return;
+        if (!self.deliverEvent(name, ev.mask)) return;
+        try self.queue.push(.modified, try types.joinRel(self.allocator, rel_dir, name), null);
     }
 
     pub fn nameAccepted(self: *const Inotify, name: []const u8) bool {
@@ -445,7 +472,7 @@ pub const Inotify = struct {
 
     fn expirePending(self: *Inotify) !void {
         if (self.pending.count() == 0) return;
-        const now = nowNs(self.io);
+        const now = common.nowNs(self.io);
         var expired: std.ArrayList(u32) = .empty;
         defer expired.deinit(self.allocator);
 
@@ -487,10 +514,6 @@ pub const Inotify = struct {
 
 fn kindFromMask(mask: u32) Io.File.Kind {
     return if (mask & linux.IN.ISDIR != 0) .directory else .file;
-}
-
-fn nowNs(io: Io) i96 {
-    return Io.Timestamp.now(io, .awake).nanoseconds;
 }
 
 test {

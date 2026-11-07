@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const common = @import("common.zig");
 const mapping = @import("mapping.zig");
 const walk = @import("../walk.zig");
 
@@ -135,8 +136,8 @@ pub fn rescan(self: anytype) !void {
         if (!new_map.contains(key.*)) try deleted.append(self.allocator, key.*);
     }
 
-    std.mem.sort([]const u8, deleted.items, {}, lessThanStr);
-    std.mem.sort([]const u8, created.items, {}, lessThanStr);
+    std.mem.sort([]const u8, deleted.items, {}, common.lessThanPath);
+    std.mem.sort([]const u8, created.items, {}, common.lessThanPath);
 
     for (deleted.items) |rel| {
         self.removeWatchTree(rel) catch {};
@@ -169,8 +170,4 @@ fn accepted(self: anytype, rel: []const u8, kind: Io.File.Kind) bool {
         return true;
     }
     return mapping.fileMatches(self.file_filter, self.extensions, rel);
-}
-
-fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }

@@ -21,14 +21,16 @@ pub const iterate = iterator_mod.iterate;
 pub const UnsortedIterator = unsorted_mod.Iterator;
 pub const iterateUnsorted = unsorted_mod.iterate;
 
-/// `Iterator.nextBorrowed` yields the same order without allocating a path per
-/// entry; the path is valid only until the next iterator call.
-///
 /// Collects entries beneath `dir` in deterministic depth-first order.
 ///
 /// This is a convenience wrapper around `iterate`; the result is
 /// materialized and sorted by the same per-directory rule. `dir` does not
-/// need to have been opened with `iterate`.
+/// need to have been opened with `iterate`. Free the result with `free` or
+/// each `Entry.deinit` plus the slice.
+///
+/// For streaming without materializing the tree, use `iterate`. Its
+/// `nextBorrowed` yields the same order without allocating a path per entry;
+/// the path is valid only until the next iterator call.
 pub fn collect(
     allocator: Allocator,
     dir: Io.Dir,

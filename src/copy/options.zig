@@ -27,7 +27,7 @@ pub const CopyOptions = struct {
     preserve_mode: bool = true,
     /// Copy the source modification time onto copied files and directories.
     /// Hard-linked files share the source inode and therefore already carry
-    /// the source timestamps. Symlink timestamps are not preserved.
+    /// the source timestamps. Linux also preserves symlink mtimes.
     preserve_times: bool = false,
     /// Hard-link regular files instead of copying their bytes when possible.
     hardlinks: HardlinkPolicy = .copy,

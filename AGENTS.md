@@ -28,6 +28,7 @@ src/
   atomic/batch.zig       transactional multi-file writeMany
   atomic/batch_types.zig public FileSpec/BatchOptions/BatchStats
   atomic/batch_ops.zig   prepare/commit/rollback phases
+  atomic/temp_writer.zig shared temp-file creation for atomic writes
   temp.zig        unique temp files/dirs + Guard
   path.zig        lexical path helpers
   path_test.zig   path tests (imported by path.zig)
@@ -37,11 +38,12 @@ src/
   walk.zig        deterministic DFS collect + streaming facade
   walk/types.zig  Entry/Options/join helpers
   walk/iterator.zig streaming sorted DFS iterator
+  walk/iterator_test.zig tests for the sorted iterator
   walk/unsorted.zig streaming unsorted scanner iterator
   durable.zig     fsync barriers
   mmap.zig        memory mappings
   mmap_posix.zig  POSIX mmap/madvise primitives
-  mmap_unsupported.zig explicit non-POSIX degradation
+  mmap_unsupported.zig explicit Windows degradation
   mmap_test.zig   mmap tests (imported by mmap.zig)
   lock.zig        public lock facade + shared retry/deadline logic
   lock/linux.zig  Linux OFD fcntl backend
@@ -49,12 +51,15 @@ src/
   lock/windows.zig Windows LockFileEx backend (compile-verified only)
   lock/unsupported.zig explicit degradation
   watch.zig       public watcher facade + backend selection
+  watch_test.zig  facade/backend-selection tests (imported by watch.zig)
+  watch/common.zig shared root resolution, clock, deadlines, path helpers
   watch/event.zig shared event queue
   watch/filter.zig kind/suffix filters + per-path debouncer
   watch/mapping.zig pure kqueue/Windows event mappings (tested on Linux)
   watch/rescan.zig shared snapshot-diff rescan
   watch/snapshot.zig shared snapshot map helpers
   watch/inotify.zig Linux backend
+  watch/inotify_test.zig Linux backend tests
   watch/inotify_unsupported.zig explicit non-Linux degradation
   watch/kqueue.zig macOS/BSD backend (compile-verified only)
   watch/kqueue_sys.zig raw kqueue/kevent interfaces
@@ -66,17 +71,34 @@ src/
   copy.zig        recursive copy/remove
   copy/options.zig public copy options/stats
   copy/remove.zig recursive remove
+  copy/reflink.zig Linux FICLONE reflink copy
   copy/sparse.zig Linux SEEK_DATA/SEEK_HOLE sparse copy
   copy/xattr.zig  Linux xattr copy via raw syscalls
-  copy_test.zig   sparse/xattr tests (imported by copy.zig)
+  copy_test.zig   copy/sparse/xattr tests (imported by copy.zig)
   root.zig        public exports
 test/integration.zig package-level tests
+bench/bench.zig  ReleaseFast microbenchmarks
+docs/            user-facing module reference (linked from README.md)
+.github/workflows/ci.yml  format, test, repeat, and cross-check gates
 ```
 
 Keep files under roughly 500 lines. Split by stable responsibility; put
 backend-specific code in `src/watch/`. Tests live beside implementation
 (or in an adjacent `*_test.zig` imported from it). Prefer focused module
-steps over one giant file.
+steps over one giant file. Shared watcher plumbing belongs in
+`watch/common.zig`, not copied into each backend.
+
+## Documentation
+
+- `README.md` is the entry point: overview, module table, quick start,
+  backend matrix, and validation commands.
+- `docs/` holds the detailed reference, one page per stable area. When a
+  public behavior, default, or limitation changes, update the matching page
+  and any README summary in the same commit.
+- Source files keep module-level `//!` docs and document public fields,
+  ownership rules, and platform degradation.
+- Do not duplicate long reference material in both README and `docs/`; link
+  instead.
 
 ## API conventions
 
@@ -104,8 +126,10 @@ steps over one giant file.
   synthesizes created/deleted events from a bounded snapshot; it is not a
   journal. `debounce_ns` is leading-edge per path; `kinds` is a false-by-default
   bitmask with `.all` as the default; `extensions` is a borrowed suffix slice.
-  Native backends apply the suffix filter before queueing file events and keep
-  snapshots aligned; directories always pass. Overflow markers bypass both kind
+  inotify, kqueue, and polling apply the suffix filter before queueing file
+  events and keep snapshots aligned; directories always pass. Windows keeps
+  snapshots aligned but relies on the facade filter, so filtered Windows file
+  events can still consume queue capacity. Overflow markers bypass both kind
   and suffix filters. Native watcher
   snapshots are seeded from the existing tree at `init` and refreshed for
   moved/renamed directories, so `rescan()` does not report pre-existing paths

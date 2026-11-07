@@ -7,10 +7,10 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const common = @import("common.zig");
 const event = @import("event.zig");
 const mapping = @import("mapping.zig");
 const walk = @import("../walk.zig");
-const path = @import("../path.zig");
 
 pub const Config = struct {
     recursive: bool = true,
@@ -50,45 +50,26 @@ pub const Poll = struct {
     rescan_max_entries: usize,
 
     pub fn init(allocator: Allocator, io: Io, path_str: []const u8, config: Config) !Poll {
-        const cwd = Io.Dir.cwd();
-        const abs_z = try cwd.realPathFileAlloc(io, path_str, allocator);
-        defer allocator.free(abs_z);
-        const st = try cwd.statFile(io, path_str, .{});
-
-        const is_dir = st.kind == .directory;
-        const setup = blk: {
-            const root_abs = if (is_dir)
-                try allocator.dupe(u8, abs_z)
-            else
-                try allocator.dupe(u8, path.dirname(abs_z));
-            errdefer allocator.free(root_abs);
-
-            const file_filter: ?[]u8 = if (is_dir)
-                null
-            else
-                try allocator.dupe(u8, path.basename(abs_z));
-            errdefer if (file_filter) |f| allocator.free(f);
-            break :blk .{ .root_abs = root_abs, .file_filter = file_filter };
-        };
+        const root = try common.resolveRoot(allocator, io, path_str);
 
         var self: Poll = .{
             .allocator = allocator,
             .io = io,
-            .root_abs = setup.root_abs,
-            .file_filter = setup.file_filter,
-            .recursive = config.recursive and is_dir,
+            .root_abs = root.abs,
+            .file_filter = root.file_filter,
+            .recursive = config.recursive and root.isDir(),
             .follow_symlinks = config.follow_symlinks,
             .extensions = config.extensions,
             .interval_ns = @intCast(@max(config.poll_interval_ns, std.time.ns_per_ms)),
             .queue = event.Queue.init(allocator, config.max_queue, config.coalesce),
             .snapshot = .init(allocator),
-            .last_scan_ns = nowNs(io),
+            .last_scan_ns = common.nowNs(io),
             .rescan_max_entries = @max(config.rescan_max_entries, 1),
         };
         errdefer self.deinit();
 
         try self.scan(.normal);
-        self.last_scan_ns = nowNs(io);
+        self.last_scan_ns = common.nowNs(io);
         return self;
     }
 
@@ -103,28 +84,25 @@ pub const Poll = struct {
     pub fn next(self: *Poll, timeout_ns: u64) !?event.Event {
         if (self.queue.pop()) |ev| return ev;
 
-        const start = nowNs(self.io);
-        const deadline: ?i96 = if (timeout_ns == std.math.maxInt(u64))
-            null
-        else
-            start + @as(i96, @intCast(timeout_ns));
+        const deadline = common.Deadline.init(self.io, timeout_ns);
 
         while (true) {
-            const now = nowNs(self.io);
+            const now = common.nowNs(self.io);
             if (now - self.last_scan_ns >= self.interval_ns) {
                 self.scan(.normal) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => self.queue.notifyOverflow(),
                 };
-                self.last_scan_ns = nowNs(self.io);
+                self.last_scan_ns = common.nowNs(self.io);
                 if (self.queue.pop()) |ev| return ev;
             }
 
-            const after = nowNs(self.io);
+            const after = common.nowNs(self.io);
             var wait_ns: i96 = self.interval_ns - (after - self.last_scan_ns);
-            if (deadline) |d| {
-                if (after >= d) return null;
-                if (d - after < wait_ns) wait_ns = d - after;
+            if (deadline.remainingNs(self.io)) |remaining| {
+                if (remaining == 0) return null;
+                const remaining_ns: i96 = @intCast(remaining);
+                if (remaining_ns < wait_ns) wait_ns = remaining_ns;
             }
             if (wait_ns <= 0) continue;
             try Io.sleep(self.io, .{ .nanoseconds = wait_ns }, .awake);
@@ -140,7 +118,7 @@ pub const Poll = struct {
             error.OutOfMemory => return err,
             else => self.queue.notifyOverflow(),
         };
-        self.last_scan_ns = nowNs(self.io);
+        self.last_scan_ns = common.nowNs(self.io);
     }
 
     fn scan(self: *Poll, mode: ScanMode) !void {
@@ -234,9 +212,9 @@ pub const Poll = struct {
             if (!new_map.contains(key.*)) try deleted.append(self.allocator, key.*);
         }
 
-        std.mem.sort([]const u8, deleted.items, {}, lessThanStr);
-        std.mem.sort([]const u8, created.items, {}, lessThanStr);
-        std.mem.sort([]const u8, modified.items, {}, lessThanStr);
+        std.mem.sort([]const u8, deleted.items, {}, common.lessThanPath);
+        std.mem.sort([]const u8, created.items, {}, common.lessThanPath);
+        std.mem.sort([]const u8, modified.items, {}, common.lessThanPath);
 
         if (mode == .normal) {
             // Pair delete+create with the same inode as a rename.
@@ -313,20 +291,16 @@ fn stateChanged(old: State, new: State) bool {
     return old.kind != new.kind or old.size != new.size or old.mtime != new.mtime;
 }
 
-fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
-fn nowNs(io: Io) i96 {
-    return Io.Timestamp.now(io, .awake).nanoseconds;
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 const watch = @import("../watch.zig");
+
+fn nowNs(io: Io) i96 {
+    return common.nowNs(io);
+}
 
 fn expectEvent(
     w: *watch.Watcher,
