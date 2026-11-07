@@ -117,6 +117,17 @@ pub const Map = struct {
         }
     }
 
+    /// Synchronizes a page-aligned subrange of the mapping. `offset` must be a
+    /// multiple of the system page size; `len` is clamped to the mapping end.
+    /// A no-op for read-only maps and empty ranges.
+    pub fn flushRange(self: *Map, offset: usize, len: usize) !void {
+        if (!self.writable) return;
+        if (self.memory) |m| {
+            if (offset >= m.len or len == 0) return;
+            try sys.syncRange(m, offset, len);
+        }
+    }
+
     /// Changes the file length of a writable map that covers the whole file.
     ///
     /// Returns `error.NotWritable` for read-only maps and `error.InvalidResize`

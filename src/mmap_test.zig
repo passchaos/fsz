@@ -47,6 +47,28 @@ test "read-write mapping flush" {
     try testing.expectEqualStrings("Hello world", data);
 }
 
+test "flushRange syncs a page-aligned subrange" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var data: [8192]u8 = undefined;
+    @memset(&data, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "range.bin", .data = &data });
+
+    const abs = try absolute(&tmp, io, "range.bin");
+    defer testing.allocator.free(abs);
+    var map = try Map.openReadWrite(io, abs);
+    defer map.deinit();
+
+    map.bytesMut()[4096] = 'y';
+    try map.flushRange(4096, 1);
+
+    const read = try tmp.dir.readFileAlloc(io, "range.bin", testing.allocator, .limited(8193));
+    defer testing.allocator.free(read);
+    try testing.expectEqual(@as(u8, 'y'), read[4096]);
+}
+
 test "empty file maps as empty" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

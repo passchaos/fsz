@@ -20,7 +20,7 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | `glob` | `matches` (`*`, `?`, `**`, `[abc]`, `[a-z]`, `[!a]`) and `matchesWith` (escapes, `{a,b}`, case-insensitive) |
 | `walk` | Deterministic DFS `collect` and bounded streaming `iterate` with depth/follow/include/extension/hidden filters and metadata |
 | `durable` | `syncFile`, `syncDir`, `syncPath` |
-| `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `resize` (grow/shrink), `advise`, `deinit` |
+| `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `flushRange`, `resize` (grow/shrink), `advise`, `deinit` |
 | `lock` | Whole-file Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout, `setMode` upgrade/downgrade |
 | `watch` | Linux inotify, macOS/BSD kqueue, Windows `ReadDirectoryChangesW`, and portable polling; bounded/coalescing queue, debounce/kind/suffix filters, overflow marker, `rescan` |
 | `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux xattrs; recursive remove |
@@ -417,10 +417,13 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 114 unit tests + 7 integration tests (121 total) in Debug,
+Current suite: 115 unit tests + 7 integration tests (122 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, and `x86_64-linux-gnu`
 without executing them. Runtime tests are Linux-first: the inotify and OFD
+lock backends are exercised here, while kqueue, `ReadDirectoryChangesW`,
+`flock`, and `LockFileEx` are compile-verified only.
+
 lock backends are exercised here, while kqueue, `ReadDirectoryChangesW`,
 `flock`, and `LockFileEx` are compile-verified only.

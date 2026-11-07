@@ -47,6 +47,13 @@ pub fn sync(memory: []align(page_size) u8) !void {
     return error.Unsupported;
 }
 
+pub fn syncRange(memory: []align(page_size) u8, offset: usize, len: usize) !void {
+    _ = memory;
+    _ = offset;
+    _ = len;
+    return error.Unsupported;
+}
+
 pub fn advise(memory: []align(page_size) u8, advice: Advice) !void {
     _ = memory;
     _ = advice;

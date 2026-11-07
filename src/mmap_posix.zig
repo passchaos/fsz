@@ -50,6 +50,14 @@ pub fn sync(memory: []align(page_size) u8) !void {
     try std.posix.msync(memory, std.posix.MSF.SYNC);
 }
 
+pub fn syncRange(memory: []align(page_size) u8, offset: usize, len: usize) !void {
+    if (offset >= memory.len or len == 0) return;
+    if (offset % std.heap.pageSize() != 0) return error.UnalignedOffset;
+    const end = @min(offset + len, memory.len);
+    const ptr: [*]align(page_size) u8 = @alignCast(memory.ptr + offset);
+    try std.posix.msync(ptr[0 .. end - offset], std.posix.MSF.SYNC);
+}
+
 pub fn advise(memory: []align(page_size) u8, advice: Advice) !void {
     if (comptime builtin.os.tag != .linux) return error.Unsupported;
     try std.posix.madvise(memory.ptr, memory.len, adviceValue(advice));
