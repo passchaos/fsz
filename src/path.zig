@@ -92,8 +92,12 @@ pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
     const root = rootOf(p);
     const prefix = p[0..root.len];
 
+    // Component pointers are small and usually fit on the stack; only fall
+    // back to the caller's allocator for unusually long paths.
+    var stack = std.heap.stackFallback(1024, alloc);
+    const temp = stack.get();
     var parts: std.ArrayList([]const u8) = .empty;
-    defer parts.deinit(alloc);
+    defer parts.deinit(temp);
 
     var it: ComponentIter = .{ .p = p[root.len..], .i = 0 };
     while (it.next()) |comp| {
@@ -102,11 +106,11 @@ pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
             if (parts.items.len > 0 and !std.mem.eql(u8, parts.items[parts.items.len - 1], "..")) {
                 _ = parts.pop();
             } else if (!root.absolute) {
-                try parts.append(alloc, comp);
+                try parts.append(temp, comp);
             }
             continue;
         }
-        try parts.append(alloc, comp);
+        try parts.append(temp, comp);
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -154,14 +158,16 @@ pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
 /// Empty parts are ignored. Absolute parts are not treated specially; use
 /// `relative`/`join` on already-classified components when that matters.
 pub fn join(alloc: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
+    var stack = std.heap.stackFallback(1024, alloc);
+    const temp = stack.get();
     var joined: std.ArrayList(u8) = .empty;
-    defer joined.deinit(alloc);
+    defer joined.deinit(temp);
     for (parts) |part| {
         if (part.len == 0) continue;
         if (joined.items.len > 0 and !isSepAt(joined.items, joined.items.len - 1)) {
-            try joined.append(alloc, sep);
+            try joined.append(temp, sep);
         }
-        try joined.appendSlice(alloc, part);
+        try joined.appendSlice(temp, part);
     }
     return normalize(alloc, joined.items);
 }
@@ -237,15 +243,17 @@ pub fn relative(alloc: Allocator, from: []const u8, to: []const u8) RelativeErro
     var fit: ComponentIter = .{ .p = from_norm[from_root.len..], .i = 0 };
     var tit: ComponentIter = .{ .p = to_norm[to_root.len..], .i = 0 };
 
+    var stack = std.heap.stackFallback(1024, alloc);
+    const temp = stack.get();
     var from_comps: std.ArrayList([]const u8) = .empty;
-    defer from_comps.deinit(alloc);
+    defer from_comps.deinit(temp);
     var to_comps: std.ArrayList([]const u8) = .empty;
-    defer to_comps.deinit(alloc);
+    defer to_comps.deinit(temp);
     while (fit.next()) |c| {
-        if (!std.mem.eql(u8, c, ".")) try from_comps.append(alloc, c);
+        if (!std.mem.eql(u8, c, ".")) try from_comps.append(temp, c);
     }
     while (tit.next()) |c| {
-        if (!std.mem.eql(u8, c, ".")) try to_comps.append(alloc, c);
+        if (!std.mem.eql(u8, c, ".")) try to_comps.append(temp, c);
     }
 
     var common: usize = 0;

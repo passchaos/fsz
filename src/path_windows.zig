@@ -115,8 +115,10 @@ pub fn isAbsolute(p: []const u8) bool {
 pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
     const root = rootOf(p);
 
+    var stack = std.heap.stackFallback(1024, alloc);
+    const temp = stack.get();
     var parts: std.ArrayList([]const u8) = .empty;
-    defer parts.deinit(alloc);
+    defer parts.deinit(temp);
 
     var i = root.len;
     while (i < p.len) {
@@ -133,11 +135,11 @@ pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
             {
                 _ = parts.pop();
             } else if (!root.isAbsolute()) {
-                try parts.append(alloc, comp);
+                try parts.append(temp, comp);
             }
             continue;
         }
-        try parts.append(alloc, comp);
+        try parts.append(temp, comp);
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -226,13 +228,15 @@ pub fn resolve(alloc: Allocator, base: []const u8, p: []const u8) Allocator.Erro
 }
 
 fn joinNormalized(alloc: Allocator, base: []const u8, p: []const u8) Allocator.Error![]u8 {
+    var stack = std.heap.stackFallback(1024, alloc);
+    const temp = stack.get();
     var joined: std.ArrayList(u8) = .empty;
-    defer joined.deinit(alloc);
-    try joined.appendSlice(alloc, base);
+    defer joined.deinit(temp);
+    try joined.appendSlice(temp, base);
     if (joined.items.len > 0 and !isSep(joined.items[joined.items.len - 1])) {
-        try joined.append(alloc, '\\');
+        try joined.append(temp, '\\');
     }
-    try joined.appendSlice(alloc, p);
+    try joined.appendSlice(temp, p);
     return normalize(alloc, joined.items);
 }
 
