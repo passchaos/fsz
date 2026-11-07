@@ -18,6 +18,7 @@ const event = @import("event.zig");
 const mapping = @import("mapping.zig");
 const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
+const snapshot_mod = @import("snapshot.zig");
 const sys = @import("kqueue_sys.zig");
 
 pub const supported = switch (builtin.os.tag) {
@@ -403,7 +404,7 @@ pub const Kqueue = struct {
 
         var it = self.watches.iterator();
         while (it.next()) |kv| {
-            if (isUnder(kv.value_ptr.rel, rel_prefix)) try to_remove.append(self.allocator, kv.key_ptr.*);
+            if (snapshot_mod.isUnder(kv.value_ptr.rel, rel_prefix)) try to_remove.append(self.allocator, kv.key_ptr.*);
         }
         for (to_remove.items) |fd| self.removeWatch(fd);
     }
@@ -461,30 +462,11 @@ pub const Kqueue = struct {
     }
 
     fn putSnapshot(self: *Kqueue, rel: []const u8, kind: Io.File.Kind) !void {
-        if (self.snapshot.getPtr(rel)) |slot| {
-            slot.* = kind;
-            return;
-        }
-        const key = try self.allocator.dupe(u8, rel);
-        errdefer self.allocator.free(key);
-        try self.snapshot.put(key, kind);
+        return snapshot_mod.put(&self.snapshot, self.allocator, rel, kind);
     }
 
     fn removeSnapshotTree(self: *Kqueue, rel: []const u8) void {
-        if (rel.len == 0) {
-            self.clearSnapshot();
-            return;
-        }
-        var stale: std.ArrayList([]const u8) = .empty;
-        defer stale.deinit(self.allocator);
-
-        var it = self.snapshot.keyIterator();
-        while (it.next()) |key| {
-            if (isUnder(key.*, rel)) stale.append(self.allocator, key.*) catch return;
-        }
-        for (stale.items) |key| {
-            if (self.snapshot.fetchRemove(key)) |kv| self.allocator.free(kv.key);
-        }
+        snapshot_mod.removeTree(&self.snapshot, self.allocator, rel);
     }
 
     /// Emits one deleted event per snapshot path under `rel` (including `rel`)
@@ -495,7 +477,7 @@ pub const Kqueue = struct {
 
         var it = self.snapshot.keyIterator();
         while (it.next()) |key| {
-            if (isUnder(key.*, rel)) try doomed.append(self.allocator, key.*);
+            if (snapshot_mod.isUnder(key.*, rel)) try doomed.append(self.allocator, key.*);
         }
         std.mem.sort([]const u8, doomed.items, {}, lessThanStr);
 
@@ -509,9 +491,7 @@ pub const Kqueue = struct {
     }
 
     pub fn clearSnapshot(self: *Kqueue) void {
-        var it = self.snapshot.keyIterator();
-        while (it.next()) |key| self.allocator.free(key.*);
-        self.snapshot.clearRetainingCapacity();
+        snapshot_mod.clear(&self.snapshot, self.allocator);
     }
 };
 
@@ -519,12 +499,6 @@ fn freeKindMap(allocator: Allocator, map: *std.StringHashMap(Io.File.Kind)) void
     var it = map.keyIterator();
     while (it.next()) |key| allocator.free(key.*);
     map.deinit();
-}
-
-fn isUnder(rel: []const u8, prefix: []const u8) bool {
-    if (prefix.len == 0) return true;
-    if (std.mem.eql(u8, rel, prefix)) return true;
-    return rel.len > prefix.len and std.mem.startsWith(u8, rel, prefix) and rel[prefix.len] == path.sep;
 }
 
 fn isDirectChild(rel: []const u8, parent: []const u8) bool {
@@ -557,7 +531,7 @@ test "kqueue path helpers" {
     try testing.expect(!isDirectChild("sub/deep/a.txt", "sub"));
     try testing.expect(!isDirectChild("other/a.txt", "sub"));
 
-    try testing.expect(isUnder("sub/a.txt", "sub"));
-    try testing.expect(isUnder("sub", "sub"));
-    try testing.expect(!isUnder("subway/a.txt", "sub"));
+    try testing.expect(snapshot_mod.isUnder("sub/a.txt", "sub"));
+    try testing.expect(snapshot_mod.isUnder("sub", "sub"));
+    try testing.expect(!snapshot_mod.isUnder("subway/a.txt", "sub"));
 }

@@ -52,6 +52,7 @@ src/
   watch/filter.zig kind/suffix filters + per-path debouncer
   watch/mapping.zig pure kqueue/Windows event mappings (tested on Linux)
   watch/rescan.zig shared snapshot-diff rescan
+  watch/snapshot.zig shared snapshot map helpers
   watch/inotify.zig Linux backend
   watch/inotify_unsupported.zig explicit non-Linux degradation
   watch/kqueue.zig macOS/BSD backend (compile-verified only)
