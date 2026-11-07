@@ -59,6 +59,28 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run_mod_test.step);
     }
 
+    // Benchmarks are always built in ReleaseFast so the numbers reflect the
+    // optimized library rather than Debug safety checks.
+    const bench_fsz = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("bench/bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_module.addImport("fsz", bench_fsz);
+    const bench_tests = b.addTest(.{
+        .name = "fsz-bench",
+        .root_module = bench_module,
+    });
+    const run_bench = b.addRunArtifact(bench_tests);
+    run_bench.has_side_effects = true;
+    const bench_step = b.step("bench", "Run ReleaseFast microbenchmarks");
+    bench_step.dependOn(&run_bench.step);
+
     const integration_module = b.createModule(.{
         .root_source_file = b.path("test/integration.zig"),
         .target = target,

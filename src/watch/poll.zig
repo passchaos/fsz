@@ -353,6 +353,26 @@ fn openWatcher(tmp: *testing.TmpDir) !watch.Watcher {
     });
 }
 
+fn pollInitWithAllocator(allocator: Allocator, path_str: []const u8, io: Io) !void {
+    var p = try Poll.init(allocator, io, path_str, .{});
+    p.deinit();
+}
+
+test "poll init survives allocation failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x" });
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        pollInitWithAllocator,
+        .{ buf[0..n], io },
+    );
+}
+
 test "poll create modify delete" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

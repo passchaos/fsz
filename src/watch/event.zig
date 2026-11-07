@@ -249,3 +249,21 @@ test "queue reuses a single consumed slot" {
     defer b.deinit(testing.allocator);
     try testing.expectEqualStrings("b", b.path);
 }
+
+fn queueWithAllocator(allocator: Allocator) !void {
+    var q = Queue.init(allocator, 4, true);
+    defer q.deinit();
+
+    try q.push(.created, try allocator.dupe(u8, "a"), null);
+    try q.push(.modified, try allocator.dupe(u8, "b"), null);
+    try q.push(.created, try allocator.dupe(u8, "c"), null);
+
+    while (q.pop()) |ev| {
+        var e = ev;
+        e.deinit(allocator);
+    }
+}
+
+test "queue survives allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, queueWithAllocator, .{});
+}

@@ -21,13 +21,20 @@ pub const Iterator = struct {
     visited: std.StringHashMap(void),
     root_key: ?[]u8,
 
+    const Name = struct {
+        name: []u8,
+        /// Kind reported by the directory iterator. May be `.unknown` on
+        /// filesystems that do not provide `d_type`.
+        kind: Io.File.Kind,
+    };
+
     const Frame = struct {
         dir: Io.Dir,
         /// Owned relative prefix for entries in this directory (empty at the
         /// root).
         rel_dir: []u8,
         /// Owned basenames sorted bytewise; consumed names are freed.
-        names: std.ArrayList([]u8),
+        names: std.ArrayList(Name),
         index: usize,
         /// Depth of the directory itself; its entries have `depth + 1`.
         depth: usize,
@@ -44,8 +51,9 @@ pub const Iterator = struct {
                 continue;
             }
 
-            const name = top.names.items[top.index];
+            const item = top.names.items[top.index];
             top.index += 1;
+            const name = item.name;
             defer self.allocator.free(name);
 
             if (self.options.skip_hidden and name[0] == '.') continue;
@@ -56,6 +64,46 @@ pub const Iterator = struct {
             }
 
             const followed = self.options.follow_symlinks;
+
+            // When not following symlinks and the iterator already reported a
+            // usable kind, avoid a stat for entries that are neither included
+            // nor directories that must be descended. Directory-only descent
+            // does not need metadata either.
+            if (!followed and item.kind != .unknown) {
+                const known_is_dir = item.kind == .directory;
+                var known_include = if (known_is_dir)
+                    self.options.include_dirs
+                else
+                    self.options.include_files;
+                if (!known_is_dir and known_include) {
+                    if (self.options.extension) |ext| {
+                        known_include = std.mem.eql(u8, path.extension(name), ext);
+                    }
+                }
+                const known_descend = known_is_dir and
+                    (if (self.options.max_depth) |max| child_depth < max else true);
+
+                if (!known_include and !known_descend) continue;
+
+                if (known_descend and !known_include) {
+                    const rel = try types.joinRel(self.allocator, top.rel_dir, name);
+                    defer self.allocator.free(rel);
+                    const opened = top.dir.openDir(self.io, name, .{
+                        .iterate = true,
+                        .follow_symlinks = false,
+                    }) catch |err| switch (err) {
+                        error.FileNotFound, error.NotDir, error.SymLinkLoop => null,
+                        else => return err,
+                    };
+                    if (opened) |child| {
+                        self.pushChild(child, rel, child_depth) catch |err| {
+                            child.close(self.io);
+                            return err;
+                        };
+                    }
+                    continue;
+                }
+            }
             const st = top.dir.statFile(self.io, name, .{ .follow_symlinks = followed }) catch |err| blk: {
                 // A dangling symlink is still a visible entry when following
                 // is enabled; fall back to the link metadata.
@@ -161,7 +209,7 @@ pub const Iterator = struct {
 
         var names = try loadNames(self.allocator, child, self.io);
         errdefer {
-            for (names.items) |name| self.allocator.free(name);
+            for (names.items) |item| self.allocator.free(item.name);
             names.deinit(self.allocator);
         }
 
@@ -183,7 +231,7 @@ pub const Iterator = struct {
         }
         frame.dir.close(self.io);
         // Names before `index` were consumed and freed by `next`.
-        for (frame.names.items[frame.index..]) |name| self.allocator.free(name);
+        for (frame.names.items[frame.index..]) |item| self.allocator.free(item.name);
         frame.names.deinit(self.allocator);
         self.allocator.free(frame.rel_dir);
     }
@@ -228,7 +276,7 @@ pub fn iterate(
 
     var names = try loadNames(allocator, root, io);
     errdefer {
-        for (names.items) |name| allocator.free(name);
+        for (names.items) |item| allocator.free(item.name);
         names.deinit(allocator);
     }
     const rel_dir = try allocator.dupe(u8, "");
@@ -245,10 +293,10 @@ pub fn iterate(
     return self;
 }
 
-fn loadNames(allocator: Allocator, dir: Io.Dir, io: Io) !std.ArrayList([]u8) {
-    var names: std.ArrayList([]u8) = .empty;
+fn loadNames(allocator: Allocator, dir: Io.Dir, io: Io) !std.ArrayList(Iterator.Name) {
+    var names: std.ArrayList(Iterator.Name) = .empty;
     errdefer {
-        for (names.items) |name| allocator.free(name);
+        for (names.items) |item| allocator.free(item.name);
         names.deinit(allocator);
     }
 
@@ -257,14 +305,14 @@ fn loadNames(allocator: Allocator, dir: Io.Dir, io: Io) !std.ArrayList([]u8) {
         if (entry.name.len == 0) continue;
         const name = try allocator.dupe(u8, entry.name);
         errdefer allocator.free(name);
-        try names.append(allocator, name);
+        try names.append(allocator, .{ .name = name, .kind = entry.kind });
     }
-    std.mem.sort([]u8, names.items, {}, lessThanName);
+    std.mem.sort(Iterator.Name, names.items, {}, lessThanName);
     return names;
 }
 
-fn lessThanName(_: void, lhs: []u8, rhs: []u8) bool {
-    return std.mem.order(u8, lhs, rhs) == .lt;
+fn lessThanName(_: void, lhs: Iterator.Name, rhs: Iterator.Name) bool {
+    return std.mem.order(u8, lhs.name, rhs.name) == .lt;
 }
 
 // ---------------------------------------------------------------------------

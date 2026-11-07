@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Format check
+        run: zig fmt --check src test bench build.zig
+
+      - name: Debug tests
+        run: zig build test
+
+      - name: ReleaseSafe tests
+        run: zig build test -Doptimize=ReleaseSafe
+
+      - name: ReleaseFast tests
+        run: zig build test -Doptimize=ReleaseFast
+
+      - name: Watcher tests (5x)
+        run: |
+          for i in 1 2 3 4 5; do
+            zig build test-watch
+          done
+
+      - name: Lock tests (5x)
+        run: |
+          for i in 1 2 3 4 5; do
+            zig build test-lock
+          done
+
+      - name: Cross-compile checks
+        run: zig build check-cross

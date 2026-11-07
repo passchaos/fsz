@@ -114,9 +114,6 @@ pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
 
     if (root.len > 0) {
         try out.appendSlice(alloc, prefix);
-        if (!(builtin.os.tag == .windows and prefix.len == 2)) {
-            // A bare drive prefix gets a separator only when a component follows.
-        }
     }
 
     if (parts.items.len == 0) {
@@ -135,8 +132,15 @@ pub fn normalize(alloc: Allocator, p: []const u8) Allocator.Error![]u8 {
         return alloc.dupe(u8, ".");
     }
 
-    for (parts.items) |comp| {
-        const needs_sep = (out.items.len > 0) or (root.len > 0 and root.absolute);
+    for (parts.items, 0..) |comp, index| {
+        // A drive-relative root such as `C:` must not gain a separator before
+        // its first component (`C:foo`, not `C:\foo`).
+        const needs_sep = if (root.absolute)
+            true
+        else if (root.len > 0)
+            index > 0
+        else
+            out.items.len > 0;
         if (needs_sep and !isSepAt(out.items, out.items.len - 1)) {
             try out.append(alloc, sep);
         }

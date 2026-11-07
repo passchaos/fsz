@@ -237,6 +237,39 @@ test "commit failure rolls back committed files" {
     try expectNoArtifacts(tmp.dir, io);
 }
 
+fn writeManyWithAllocator(
+    allocator: Allocator,
+    dir: Io.Dir,
+    io: Io,
+    specs: []const FileSpec,
+) !void {
+    _ = writeMany(allocator, dir, io, specs, .{}) catch |err| {
+        try expectNoArtifacts(dir, io);
+        return err;
+    };
+    try expectNoArtifacts(dir, io);
+}
+
+test "writeMany survives allocation failure" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.txt", .data = "one-old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two.txt", .data = "two-old" });
+
+    const specs = [_]FileSpec{
+        .{ .path = "one.txt", .bytes = "one-new" },
+        .{ .path = "two.txt", .bytes = "two-new" },
+    };
+    try testing.checkAllAllocationFailures(
+        a,
+        writeManyWithAllocator,
+        .{ tmp.dir, io, &specs },
+    );
+}
+
 test "empty batch, duplicate paths, and directory targets" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -263,6 +296,14 @@ test "empty batch, duplicate paths, and directory targets" {
     try testing.expectError(
         error.IsDir,
         writeMany(a, tmp.dir, io, &dir_target, .{}),
+    );
+
+    const absolute_target = [_]FileSpec{
+        .{ .path = "/fsz-absolute-target", .bytes = "x" },
+    };
+    try testing.expectError(
+        error.InvalidPath,
+        writeMany(a, tmp.dir, io, &absolute_target, .{}),
     );
     try expectNoArtifacts(tmp.dir, io);
 }

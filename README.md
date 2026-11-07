@@ -414,6 +414,7 @@ zig build test-watch          # focused watcher tests
 zig build test-lock           # focused lock tests
 zig build test-path           # any module: test-atomic, test-glob, ...
 zig build check-cross         # compile-only macOS/Windows/Linux cross checks
+zig build bench               # ReleaseFast microbenchmarks
 ```
 
 Current suite: 109 unit tests + 7 integration tests (116 total) in Debug,

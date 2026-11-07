@@ -165,6 +165,23 @@ test "extension filter and skip_hidden" {
     }
 }
 
+fn collectWithAllocator(allocator: Allocator, dir: Io.Dir, io: Io) !void {
+    const entries = try collect(allocator, dir, io, .{});
+    free(allocator, entries);
+}
+
+test "collect survives allocation failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try buildTree(tmp.dir, io);
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        collectWithAllocator,
+        .{ tmp.dir, io },
+    );
+}
+
 test "symlink policy and cycle detection" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

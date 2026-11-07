@@ -16,7 +16,7 @@ const linux = std.os.linux;
 const seek_data: usize = 3;
 const seek_hole: usize = 4;
 
-const copy_chunk: usize = 32 * 1024;
+const copy_chunk: usize = 128 * 1024;
 
 pub const SparseError = error{
     SparseUnsupported,

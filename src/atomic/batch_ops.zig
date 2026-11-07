@@ -71,6 +71,9 @@ pub const ParentCache = struct {
 pub fn validatePath(p: []const u8) !void {
     if (p.len == 0 or p[p.len - 1] == '/') return error.InvalidPath;
     if (std.mem.indexOfScalar(u8, p, 0) != null) return error.InvalidPath;
+    // Batch paths are relative to the caller-provided directory; an absolute
+    // path would escape it through `openDir`.
+    if (path.isAbsolute(p)) return error.InvalidPath;
     if (path.basename(p).len == 0) return error.InvalidPath;
 }
 
