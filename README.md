@@ -420,7 +420,7 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 115 unit tests + 7 integration tests (122 total) in Debug,
+Current suite: 116 unit tests + 7 integration tests (123 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, and `x86_64-linux-gnu`
