@@ -26,6 +26,48 @@ pub const Prepared = struct {
     committed: bool = false,
 };
 
+/// Caches one directory handle per unique parent path for the duration of a
+/// `writeMany` call. Preparing, committing, rolling back, and syncing a batch
+/// otherwise reopen the same directory once per file.
+pub const ParentCache = struct {
+    allocator: Allocator,
+    root: Io.Dir,
+    io: Io,
+    dirs: std.StringHashMap(Io.Dir),
+
+    pub fn init(allocator: Allocator, root: Io.Dir, io: Io) ParentCache {
+        return .{
+            .allocator = allocator,
+            .root = root,
+            .io = io,
+            .dirs = .init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *ParentCache) void {
+        var it = self.dirs.iterator();
+        while (it.next()) |kv| {
+            kv.value_ptr.close(self.io);
+            self.allocator.free(kv.key_ptr.*);
+        }
+        self.dirs.deinit();
+        self.* = undefined;
+    }
+
+    /// Returns a borrowed handle. `"."` maps to the caller-provided root.
+    pub fn get(self: *ParentCache, parent_path: []const u8) !Io.Dir {
+        if (std.mem.eql(u8, parent_path, ".")) return self.root;
+        if (self.dirs.get(parent_path)) |dir| return dir;
+
+        const dir = try self.root.openDir(self.io, parent_path, .{});
+        errdefer dir.close(self.io);
+        const key = try self.allocator.dupe(u8, parent_path);
+        errdefer self.allocator.free(key);
+        try self.dirs.put(key, dir);
+        return dir;
+    }
+};
+
 pub fn validatePath(p: []const u8) !void {
     if (p.len == 0 or p[p.len - 1] == '/') return error.InvalidPath;
     if (std.mem.indexOfScalar(u8, p, 0) != null) return error.InvalidPath;
@@ -34,7 +76,7 @@ pub fn validatePath(p: []const u8) !void {
 
 pub fn prepareOne(
     allocator: Allocator,
-    dir: Io.Dir,
+    parents: *ParentCache,
     io: Io,
     spec: types.FileSpec,
     options: types.BatchOptions,
@@ -46,13 +88,7 @@ pub fn prepareOne(
     const parent_owned = try allocator.dupe(u8, parent_path);
     errdefer allocator.free(parent_owned);
 
-    var parent = dir;
-    var close_parent = false;
-    if (!std.mem.eql(u8, parent_path, ".")) {
-        parent = try dir.openDir(io, parent_path, .{});
-        close_parent = true;
-    }
-    defer if (close_parent) parent.close(io);
+    const parent = try parents.get(parent_path);
 
     var had_original = false;
     var permissions: Io.File.Permissions = spec.mode orelse .default_file;
@@ -135,117 +171,85 @@ pub fn createTemp(
 
 pub fn commitOne(
     allocator: Allocator,
-    dir: Io.Dir,
-    io: Io,
+    parents: *ParentCache,
     prepared: *Prepared,
     options: types.BatchOptions,
 ) !void {
-    var parent = dir;
-    var close_parent = false;
-    if (!std.mem.eql(u8, prepared.parent, ".")) {
-        parent = try dir.openDir(io, prepared.parent, .{});
-        close_parent = true;
-    }
-    defer if (close_parent) parent.close(io);
+    const parent = try parents.get(prepared.parent);
 
     if (prepared.had_original and options.backup_existing) {
-        const backup = try makeBackupName(allocator, io, prepared.base);
-        parent.rename(prepared.base, parent, backup, io) catch |err| {
+        const backup = try makeBackupName(allocator, parents.io, prepared.base);
+        parent.rename(prepared.base, parent, backup, parents.io) catch |err| {
             allocator.free(backup);
             return err;
         };
         prepared.backup_name = backup;
     }
 
-    parent.rename(prepared.temp_name, parent, prepared.base, io) catch |err| {
+    parent.rename(prepared.temp_name, parent, prepared.base, parents.io) catch |err| {
         // Put the original back immediately when possible. The backup name is
         // retained so `rollback` can retry if this best-effort restore fails.
         if (prepared.backup_name) |backup| {
-            parent.rename(backup, parent, prepared.base, io) catch {};
+            parent.rename(backup, parent, prepared.base, parents.io) catch {};
         }
         return err;
     };
     prepared.committed = true;
 }
 
-pub fn rollback(dir: Io.Dir, io: Io, prepared: []Prepared) void {
+pub fn rollback(parents: *ParentCache, prepared: []Prepared) void {
     var index = prepared.len;
     while (index > 0) {
         index -= 1;
         const p = &prepared[index];
-
-        var parent = dir;
-        var close_parent = false;
-        if (!std.mem.eql(u8, p.parent, ".")) {
-            parent = dir.openDir(io, p.parent, .{}) catch continue;
-            close_parent = true;
-        }
-        defer if (close_parent) parent.close(io);
+        const parent = parents.get(p.parent) catch continue;
 
         if (p.committed) {
             if (p.backup_name) |backup| {
-                parent.rename(backup, parent, p.base, io) catch {
-                    parent.deleteFile(io, p.base) catch {};
-                    parent.rename(backup, parent, p.base, io) catch {};
+                parent.rename(backup, parent, p.base, parents.io) catch {
+                    parent.deleteFile(parents.io, p.base) catch {};
+                    parent.rename(backup, parent, p.base, parents.io) catch {};
                 };
             } else {
-                parent.deleteFile(io, p.base) catch {};
+                parent.deleteFile(parents.io, p.base) catch {};
             }
         } else if (p.backup_name) |backup| {
-            parent.rename(backup, parent, p.base, io) catch {};
+            parent.rename(backup, parent, p.base, parents.io) catch {};
         }
-        parent.deleteFile(io, p.temp_name) catch {};
+        parent.deleteFile(parents.io, p.temp_name) catch {};
     }
 }
 
-pub fn deleteTemps(dir: Io.Dir, io: Io, prepared: []const Prepared) void {
+pub fn deleteTemps(parents: *ParentCache, prepared: []const Prepared) void {
     for (prepared) |p| {
-        var parent = dir;
-        var close_parent = false;
-        if (!std.mem.eql(u8, p.parent, ".")) {
-            parent = dir.openDir(io, p.parent, .{}) catch continue;
-            close_parent = true;
-        }
-        defer if (close_parent) parent.close(io);
-        parent.deleteFile(io, p.temp_name) catch {};
+        const parent = parents.get(p.parent) catch continue;
+        parent.deleteFile(parents.io, p.temp_name) catch {};
     }
 }
 
 /// Backup cleanup after a successful commit. Best-effort: a failed delete
 /// does not turn a committed batch into an error.
-pub fn deleteBackups(dir: Io.Dir, io: Io, prepared: []const Prepared) void {
+pub fn deleteBackups(parents: *ParentCache, prepared: []const Prepared) void {
     for (prepared) |p| {
         const backup = p.backup_name orelse continue;
-        var parent = dir;
-        var close_parent = false;
-        if (!std.mem.eql(u8, p.parent, ".")) {
-            parent = dir.openDir(io, p.parent, .{}) catch continue;
-            close_parent = true;
-        }
-        defer if (close_parent) parent.close(io);
-        parent.deleteFile(io, backup) catch {};
+        const parent = parents.get(p.parent) catch continue;
+        parent.deleteFile(parents.io, backup) catch {};
     }
 }
 
-pub fn syncParents(dir: Io.Dir, io: Io, prepared: []const Prepared) !void {
-    for (prepared, 0..) |p, index| {
-        var seen = false;
-        for (prepared[0..index]) |previous| {
-            if (std.mem.eql(u8, previous.parent, p.parent)) {
-                seen = true;
-                break;
-            }
-        }
-        if (seen) continue;
+pub fn syncParents(
+    allocator: Allocator,
+    parents: *ParentCache,
+    prepared: []const Prepared,
+) !void {
+    var seen: std.StringHashMap(void) = .init(allocator);
+    defer seen.deinit();
 
-        var parent = dir;
-        var close_parent = false;
-        if (!std.mem.eql(u8, p.parent, ".")) {
-            parent = try dir.openDir(io, p.parent, .{});
-            close_parent = true;
-        }
-        defer if (close_parent) parent.close(io);
-        try durable.syncDir(parent, io);
+    for (prepared) |p| {
+        const gop = try seen.getOrPut(p.parent);
+        if (gop.found_existing) continue;
+        const parent = try parents.get(p.parent);
+        try durable.syncDir(parent, parents.io);
     }
 }
 

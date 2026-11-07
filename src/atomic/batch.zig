@@ -45,15 +45,19 @@ pub fn writeMany(
     if (specs.len == 0) return .{ .files = 0, .backups = 0, .bytes = 0 };
 
     // Validate everything and reject duplicate targets before touching disk.
-    for (specs, 0..) |spec, index| {
+    var seen: std.StringHashMap(void) = .init(allocator);
+    defer seen.deinit();
+    for (specs) |spec| {
         try ops.validatePath(spec.path);
-        for (specs[0..index]) |previous| {
-            if (std.mem.eql(u8, previous.path, spec.path)) return error.DuplicatePath;
-        }
+        const gop = try seen.getOrPut(spec.path);
+        if (gop.found_existing) return error.DuplicatePath;
     }
 
     const prepared = try allocator.alloc(ops.Prepared, specs.len);
     defer allocator.free(prepared);
+
+    var parents = ops.ParentCache.init(allocator, dir, io);
+    defer parents.deinit();
 
     var initialized: usize = 0;
     defer {
@@ -67,17 +71,17 @@ pub fn writeMany(
     var stats: BatchStats = .{ .files = specs.len, .backups = 0, .bytes = 0 };
 
     // Phase A cleanup: remove any temporary files written before the failure.
-    errdefer ops.deleteTemps(dir, io, prepared[0..initialized]);
+    errdefer ops.deleteTemps(&parents, prepared[0..initialized]);
 
     for (specs, 0..) |spec, index| {
-        prepared[index] = try ops.prepareOne(allocator, dir, io, spec, options);
+        prepared[index] = try ops.prepareOne(allocator, &parents, io, spec, options);
         initialized = index + 1;
         stats.bytes += @as(u64, @intCast(spec.bytes.len));
     }
 
     // Phase B cleanup: restore backups and remove new targets. Runs before
     // the phase A cleanup because it is registered later.
-    errdefer ops.rollback(dir, io, prepared[0..initialized]);
+    errdefer ops.rollback(&parents, prepared[0..initialized]);
 
     for (prepared[0..initialized], 0..) |*p, index| {
         if (test_fail_commit_index) |fail_index| {
@@ -86,13 +90,13 @@ pub fn writeMany(
                 return test_commit_error;
             }
         }
-        try ops.commitOne(allocator, dir, io, p, options);
+        try ops.commitOne(allocator, &parents, p, options);
         if (p.backup_name != null) stats.backups += 1;
     }
 
-    if (options.sync_dir) try ops.syncParents(dir, io, prepared[0..initialized]);
+    if (options.sync_dir) try ops.syncParents(allocator, &parents, prepared[0..initialized]);
 
-    ops.deleteBackups(dir, io, prepared[0..initialized]);
+    ops.deleteBackups(&parents, prepared[0..initialized]);
     return stats;
 }
 

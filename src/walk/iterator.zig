@@ -55,9 +55,6 @@ pub const Iterator = struct {
                 if (child_depth > max) continue;
             }
 
-            const rel = try types.joinRel(self.allocator, top.rel_dir, name);
-            defer self.allocator.free(rel);
-
             const followed = self.options.follow_symlinks;
             const st = top.dir.statFile(self.io, name, .{ .follow_symlinks = followed }) catch |err| blk: {
                 // A dangling symlink is still a visible entry when following
@@ -73,42 +70,50 @@ pub const Iterator = struct {
             var include = if (is_dir) self.options.include_dirs else self.options.include_files;
             if (!is_dir and include) {
                 if (self.options.extension) |ext| {
-                    include = std.mem.eql(u8, path.extension(rel), ext);
+                    include = std.mem.eql(u8, path.extension(name), ext);
+                }
+            }
+            const descend = is_dir and
+                (if (self.options.max_depth) |max| child_depth < max else true);
+
+            // Only materialize the relative path when it is needed for an
+            // entry or for descending. The same allocation is transferred to
+            // the returned entry, so files are no longer allocated twice.
+            var rel: ?[]u8 = null;
+            errdefer if (rel) |r| self.allocator.free(r);
+            if (include or descend) {
+                rel = try types.joinRel(self.allocator, top.rel_dir, name);
+            }
+
+            if (descend) {
+                const opened = top.dir.openDir(self.io, name, .{
+                    .iterate = true,
+                    .follow_symlinks = followed,
+                }) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => null,
+                    else => return err,
+                };
+                if (opened) |child| {
+                    self.pushChild(child, rel.?, child_depth) catch |err| {
+                        child.close(self.io);
+                        return err;
+                    };
                 }
             }
 
             var entry: ?types.Entry = null;
             if (include) {
-                const owned = try self.allocator.dupe(u8, rel);
-                errdefer self.allocator.free(owned);
                 entry = .{
-                    .path = owned,
+                    .path = rel.?,
                     .kind = st.kind,
                     .size = st.size,
                     .mtime = st.mtime.nanoseconds,
                     .inode = @intCast(st.inode),
                 };
+                rel = null;
             }
 
-            if (is_dir) {
-                const descend = if (self.options.max_depth) |max| child_depth < max else true;
-                if (descend) {
-                    const opened = top.dir.openDir(self.io, name, .{
-                        .iterate = true,
-                        .follow_symlinks = followed,
-                    }) catch |err| switch (err) {
-                        error.FileNotFound, error.NotDir => null,
-                        else => return err,
-                    };
-                    if (opened) |child| {
-                        self.pushChild(child, rel, child_depth) catch |err| {
-                            child.close(self.io);
-                            return err;
-                        };
-                    }
-                }
-            }
-
+            if (rel) |r| self.allocator.free(r);
             if (entry) |e| return e;
         }
         return null;

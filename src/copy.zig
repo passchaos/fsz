@@ -78,6 +78,34 @@ fn copyDir(
 ) anyerror!void {
     if (depth > ctx.options.max_depth) return error.DepthLimitExceeded;
 
+    var src_child = try src_parent.openDir(ctx.io, src_name, .{
+        .iterate = true,
+        .follow_symlinks = true,
+    });
+    defer src_child.close(ctx.io);
+
+    // Cycles are only possible when following symlinks. Avoid the realpath
+    // syscall and the visited-map allocation for the common `.copy`/`.skip`
+    // policies, and detect a cycle before creating an empty destination.
+    var stack_key: ?[]u8 = null;
+    if (ctx.options.symlinks == .follow) {
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        if (src_child.realPath(ctx.io, &buf)) |len| {
+            if (ctx.visited.contains(buf[0..len])) {
+                ctx.stats.skipped += 1;
+                return;
+            }
+            const key = try ctx.allocator.dupe(u8, buf[0..len]);
+            errdefer ctx.allocator.free(key);
+            try ctx.visited.put(key, {});
+            stack_key = key;
+        } else |_| {}
+    }
+    defer if (stack_key) |key| {
+        _ = ctx.visited.remove(key);
+        ctx.allocator.free(key);
+    };
+
     dst_parent.createDir(ctx.io, dst_name, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {
             const dst_stat = try dst_parent.statFile(ctx.io, dst_name, .{ .follow_symlinks = false });
@@ -91,30 +119,8 @@ fn copyDir(
     };
     ctx.stats.dirs += 1;
 
-    var src_child = try src_parent.openDir(ctx.io, src_name, .{
-        .iterate = true,
-        .follow_symlinks = true,
-    });
-    defer src_child.close(ctx.io);
-    var dst_child = try dst_parent.openDir(ctx.io, dst_name, .{ .iterate = true });
+    var dst_child = try dst_parent.openDir(ctx.io, dst_name, .{});
     defer dst_child.close(ctx.io);
-
-    var stack_key: ?[]u8 = null;
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    if (src_child.realPath(ctx.io, &buf)) |len| {
-        if (ctx.visited.contains(buf[0..len])) {
-            ctx.stats.skipped += 1;
-            return;
-        }
-        const key = try ctx.allocator.dupe(u8, buf[0..len]);
-        errdefer ctx.allocator.free(key);
-        try ctx.visited.put(key, {});
-        stack_key = key;
-    } else |_| {}
-    defer if (stack_key) |key| {
-        _ = ctx.visited.remove(key);
-        ctx.allocator.free(key);
-    };
 
     var it = src_child.iterate();
     while (try it.next(ctx.io)) |entry| {

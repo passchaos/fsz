@@ -46,7 +46,7 @@ pub const Inotify = struct {
     /// `rescan` to synthesize created/deleted events.
     snapshot: std.StringHashMap(Io.File.Kind),
     rescan_max_entries: usize,
-    read_buf: [16 * 1024]u8 = undefined,
+    read_buf: [64 * 1024]u8 = undefined,
 
     pub fn init(allocator: Allocator, io: Io, path_str: []const u8, config: Config) !Inotify {
         if (comptime builtin.os.tag != .linux) return error.Unsupported;

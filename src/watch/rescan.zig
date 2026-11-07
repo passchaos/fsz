@@ -12,28 +12,15 @@
 
 const std = @import("std");
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
 const walk = @import("../walk.zig");
-const path = @import("../path.zig");
 
 pub fn rescan(self: anytype) !void {
-    var new_map: std.StringHashMap(Io.File.Kind) = .init(self.allocator);
-    var keep_new = true;
-    defer if (keep_new) freeMap(self.allocator, &new_map);
+    var it_opt: ?walk.Iterator = null;
+    defer if (it_opt) |*it| it.deinit();
 
-    var entries_opt: ?[]walk.Entry = null;
-    defer if (entries_opt) |entries| walk.free(self.allocator, entries);
-
-    const dir = Io.Dir.cwd().openDir(self.io, self.root_abs, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => null,
-        else => {
-            self.queue.notifyOverflow();
-            return;
-        },
-    };
-    if (dir) |d| {
-        defer d.close(self.io);
-        entries_opt = walk.collect(self.allocator, d, self.io, .{
+    if (Io.Dir.cwd().openDir(self.io, self.root_abs, .{ .iterate = true })) |dir| {
+        defer dir.close(self.io);
+        it_opt = walk.iterate(self.allocator, dir, self.io, .{
             .max_depth = if (self.recursive) null else 1,
             .follow_symlinks = false,
             .include_dirs = true,
@@ -45,21 +32,26 @@ pub fn rescan(self: anytype) !void {
                 return;
             },
         };
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => {
+            self.queue.notifyOverflow();
+            return;
+        },
     }
-    const entries: []const walk.Entry = if (entries_opt) |e| e else &.{};
 
-    // `+ 1` accounts for the root entry.
-    if (entries.len >= self.rescan_max_entries) {
-        self.queue.notifyOverflow();
-        return;
-    }
+    var new_map: std.StringHashMap(Io.File.Kind) = .init(self.allocator);
+    var committed = false;
+    defer if (!committed) new_map.deinit();
 
-    if (dir != null) {
-        try putOwned(self.allocator, &new_map, "", .directory);
-    }
-    for (entries) |entry| {
-        if (!accepted(self, entry.path)) continue;
-        try putOwned(self.allocator, &new_map, entry.path, entry.kind);
+    // New paths transferred into `new_map`; tracked so an aborted rescan can
+    // free them without touching keys borrowed from the previous snapshot.
+    var new_keys: std.ArrayList([]const u8) = .empty;
+    defer {
+        if (!committed) {
+            for (new_keys.items) |key| self.allocator.free(key);
+        }
+        new_keys.deinit(self.allocator);
     }
 
     var created: std.ArrayList([]const u8) = .empty;
@@ -67,13 +59,85 @@ pub fn rescan(self: anytype) !void {
     var deleted: std.ArrayList([]const u8) = .empty;
     defer deleted.deinit(self.allocator);
 
+    var entry_count: usize = 0;
+    if (it_opt) |*it| {
+        while (true) {
+            const maybe_entry = it.next() catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    self.queue.notifyOverflow();
+                    return;
+                },
+            };
+            const entry = maybe_entry orelse break;
+
+            entry_count += 1;
+            // `+ 1` accounts for the root entry.
+            if (entry_count >= self.rescan_max_entries) {
+                self.queue.notifyOverflow();
+                return;
+            }
+            if (!accepted(self, entry.path)) {
+                self.allocator.free(entry.path);
+                continue;
+            }
+
+            if (self.snapshot.getEntry(entry.path)) |old_entry| {
+                // Reuse the old key instead of allocating a duplicate.
+                const old_key = old_entry.key_ptr.*;
+                const gop = new_map.getOrPut(old_key) catch |err| {
+                    self.allocator.free(entry.path);
+                    return err;
+                };
+                if (!gop.found_existing) gop.value_ptr.* = entry.kind;
+                self.allocator.free(entry.path);
+            } else {
+                const gop = new_map.getOrPut(entry.path) catch |err| {
+                    self.allocator.free(entry.path);
+                    return err;
+                };
+                if (gop.found_existing) {
+                    self.allocator.free(entry.path);
+                } else {
+                    gop.value_ptr.* = entry.kind;
+                    new_keys.append(self.allocator, entry.path) catch |err| {
+                        _ = new_map.remove(entry.path);
+                        self.allocator.free(entry.path);
+                        return err;
+                    };
+                    try created.append(self.allocator, entry.path);
+                }
+            }
+        }
+    }
+
+    if (it_opt != null) {
+        if (self.snapshot.getEntry("")) |old_root| {
+            const old_key = old_root.key_ptr.*;
+            const gop = try new_map.getOrPut(old_key);
+            if (!gop.found_existing) gop.value_ptr.* = .directory;
+        } else {
+            const key = try self.allocator.dupe(u8, "");
+            const gop = new_map.getOrPut(key) catch |err| {
+                self.allocator.free(key);
+                return err;
+            };
+            if (gop.found_existing) {
+                self.allocator.free(key);
+            } else {
+                gop.value_ptr.* = .directory;
+                new_keys.append(self.allocator, key) catch |err| {
+                    _ = new_map.remove(key);
+                    self.allocator.free(key);
+                    return err;
+                };
+            }
+        }
+    }
+
     var old_it = self.snapshot.keyIterator();
     while (old_it.next()) |key| {
         if (!new_map.contains(key.*)) try deleted.append(self.allocator, key.*);
-    }
-    var new_it = new_map.keyIterator();
-    while (new_it.next()) |key| {
-        if (!self.snapshot.contains(key.*)) try created.append(self.allocator, key.*);
     }
 
     std.mem.sort([]const u8, deleted.items, {}, lessThanStr);
@@ -87,38 +151,26 @@ pub fn rescan(self: anytype) !void {
         try self.queue.push(.created, try self.allocator.dupe(u8, rel), null);
     }
 
-    // Rebuild watches for the current tree. Existing watches are updated in
-    // place; watches for removed directories are deleted above.
-    if (dir != null) {
-        self.addWatchTree(self.root_abs, "", false, 0) catch {};
+    // Keys reused by `new_map` are now owned by it; free only the paths that
+    // disappeared from the tree.
+    var old_key_it = self.snapshot.keyIterator();
+    while (old_key_it.next()) |key| {
+        if (!new_map.contains(key.*)) self.allocator.free(key.*);
     }
-
-    self.clearSnapshot();
     self.snapshot.deinit();
     self.snapshot = new_map;
-    keep_new = false;
+    committed = true;
+
+    // Rebuild watches for the current tree. Existing watches are updated in
+    // place; watches for removed directories are deleted above.
+    if (it_opt != null) {
+        self.addWatchTree(self.root_abs, "", false, 0) catch {};
+    }
 }
 
 fn accepted(self: anytype, rel: []const u8) bool {
     if (self.file_filter) |filter| return std.mem.eql(u8, rel, filter);
     return true;
-}
-
-fn putOwned(
-    allocator: Allocator,
-    map: *std.StringHashMap(Io.File.Kind),
-    rel: []const u8,
-    kind: Io.File.Kind,
-) !void {
-    const key = try allocator.dupe(u8, rel);
-    errdefer allocator.free(key);
-    try map.put(key, kind);
-}
-
-fn freeMap(allocator: Allocator, map: *std.StringHashMap(Io.File.Kind)) void {
-    var it = map.keyIterator();
-    while (it.next()) |key| allocator.free(key.*);
-    map.deinit();
 }
 
 fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {

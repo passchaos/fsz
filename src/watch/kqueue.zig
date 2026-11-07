@@ -195,7 +195,7 @@ pub const Kqueue = struct {
                 timeout_ptr = &timeout_ts;
             }
 
-            var events: [16]std.posix.Kevent = undefined;
+            var events: [64]std.posix.Kevent = undefined;
             const n = sys.kevent(self.kq_fd, &.{}, &events, timeout_ptr) catch |err| switch (err) {
                 error.Interrupted => continue,
                 else => return err,

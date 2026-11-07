@@ -138,42 +138,35 @@ pub const Poll = struct {
     }
 
     fn scan(self: *Poll, mode: ScanMode) !void {
-        var entries_opt: ?[]walk.Entry = null;
-        defer if (entries_opt) |entries| walk.free(self.allocator, entries);
+        var it_opt: ?walk.Iterator = null;
+        defer if (it_opt) |*it| it.deinit();
 
-        const dir = Io.Dir.cwd().openDir(self.io, self.root_abs, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        if (dir) |d| {
-            defer d.close(self.io);
-            entries_opt = try walk.collect(self.allocator, d, self.io, .{
+        if (Io.Dir.cwd().openDir(self.io, self.root_abs, .{ .iterate = true })) |dir| {
+            defer dir.close(self.io);
+            it_opt = try walk.iterate(self.allocator, dir, self.io, .{
                 .max_depth = if (self.recursive) null else 1,
                 .follow_symlinks = self.follow_symlinks,
                 .include_dirs = true,
                 .include_files = true,
             });
-        }
-        const entries: []const walk.Entry = if (entries_opt) |e| e else &.{};
-
-        if (mode == .rescan and entries.len > self.rescan_max_entries) {
-            self.queue.notifyOverflow();
-            return;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
         }
 
         var new_map: std.StringHashMap(State) = .init(self.allocator);
-        errdefer freeMap(self.allocator, &new_map);
+        var committed = false;
+        defer if (!committed) new_map.deinit();
 
-        for (entries) |entry| {
-            if (!self.accepted(entry.path)) continue;
-            const key = try self.allocator.dupe(u8, entry.path);
-            errdefer self.allocator.free(key);
-            try new_map.put(key, .{
-                .kind = entry.kind,
-                .size = entry.size,
-                .mtime = entry.mtime,
-                .inode = entry.inode,
-            });
+        // New paths transferred into `new_map`; tracked so an aborted scan
+        // (for example a rescan over the entry limit) can free them without
+        // touching keys borrowed from the previous snapshot.
+        var new_keys: std.ArrayList([]const u8) = .empty;
+        defer {
+            if (!committed) {
+                for (new_keys.items) |key| self.allocator.free(key);
+            }
+            new_keys.deinit(self.allocator);
         }
 
         var deleted: std.ArrayList([]const u8) = .empty;
@@ -183,21 +176,64 @@ pub const Poll = struct {
         var modified: std.ArrayList([]const u8) = .empty;
         defer modified.deinit(self.allocator);
 
-        var old_it = self.snapshot.iterator();
-        while (old_it.next()) |kv| {
-            if (!new_map.contains(kv.key_ptr.*)) try deleted.append(self.allocator, kv.key_ptr.*);
-        }
-        for (entries) |entry| {
-            if (!self.accepted(entry.path)) continue;
-            if (self.snapshot.get(entry.path)) |old| {
-                if (mode == .normal and
-                    (old.kind != entry.kind or old.size != entry.size or old.mtime != entry.mtime))
-                {
-                    try modified.append(self.allocator, entry.path);
+        var entry_count: usize = 0;
+        if (it_opt) |*it| {
+            while (try it.next()) |entry| {
+                entry_count += 1;
+                if (mode == .rescan and entry_count > self.rescan_max_entries) {
+                    self.queue.notifyOverflow();
+                    return;
                 }
-            } else {
-                try created.append(self.allocator, entry.path);
+                if (!self.accepted(entry.path)) {
+                    self.allocator.free(entry.path);
+                    continue;
+                }
+
+                const state: State = .{
+                    .kind = entry.kind,
+                    .size = entry.size,
+                    .mtime = entry.mtime,
+                    .inode = entry.inode,
+                };
+
+                if (self.snapshot.getEntry(entry.path)) |old_entry| {
+                    // Reuse the old key instead of allocating a duplicate.
+                    const old_key = old_entry.key_ptr.*;
+                    const old_state = old_entry.value_ptr.*;
+                    const gop = new_map.getOrPut(old_key) catch |err| {
+                        self.allocator.free(entry.path);
+                        return err;
+                    };
+                    if (!gop.found_existing) gop.value_ptr.* = state;
+                    // The old snapshot key is reused; this walker-owned copy is
+                    // no longer needed.
+                    self.allocator.free(entry.path);
+                    if (mode == .normal and stateChanged(old_state, state)) {
+                        try modified.append(self.allocator, old_key);
+                    }
+                } else {
+                    const gop = new_map.getOrPut(entry.path) catch |err| {
+                        self.allocator.free(entry.path);
+                        return err;
+                    };
+                    if (gop.found_existing) {
+                        self.allocator.free(entry.path);
+                    } else {
+                        gop.value_ptr.* = state;
+                        new_keys.append(self.allocator, entry.path) catch |err| {
+                            _ = new_map.remove(entry.path);
+                            self.allocator.free(entry.path);
+                            return err;
+                        };
+                        try created.append(self.allocator, entry.path);
+                    }
+                }
             }
+        }
+
+        var old_it = self.snapshot.keyIterator();
+        while (old_it.next()) |key| {
+            if (!new_map.contains(key.*)) try deleted.append(self.allocator, key.*);
         }
 
         std.mem.sort([]const u8, deleted.items, {}, lessThanStr);
@@ -248,8 +284,16 @@ pub const Poll = struct {
                 try self.queue.push(.created, try self.allocator.dupe(u8, p), null);
             }
         }
-        freeMap(self.allocator, &self.snapshot);
+
+        // Keys reused by `new_map` are now owned by it; free only the paths
+        // that disappeared from the tree.
+        var old_key_it = self.snapshot.keyIterator();
+        while (old_key_it.next()) |key| {
+            if (!new_map.contains(key.*)) self.allocator.free(key.*);
+        }
+        self.snapshot.deinit();
         self.snapshot = new_map;
+        committed = true;
     }
 
     fn accepted(self: *const Poll, rel: []const u8) bool {
@@ -262,6 +306,10 @@ fn freeMap(allocator: Allocator, map: *std.StringHashMap(State)) void {
     var it = map.keyIterator();
     while (it.next()) |key| allocator.free(key.*);
     map.deinit();
+}
+
+fn stateChanged(old: State, new: State) bool {
+    return old.kind != new.kind or old.size != new.size or old.mtime != new.mtime;
 }
 
 fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {

@@ -61,7 +61,7 @@ pub const WindowsWatcher = struct {
     /// Owned old name from a `RENAMED_OLD_NAME` record, waiting for the
     /// matching `RENAMED_NEW_NAME` record.
     pending_old: ?[]u8,
-    read_buf: [16 * 1024]u8 align(@alignOf(windows.DWORD)) = undefined,
+    read_buf: [64 * 1024]u8 align(@alignOf(windows.DWORD)) = undefined,
 
     pub fn init(
         allocator: Allocator,
