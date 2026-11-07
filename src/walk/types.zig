@@ -52,13 +52,41 @@ pub const Options = struct {
     skip_hidden: bool = false,
 };
 
-/// Joins a relative directory prefix and a basename with the platform
-/// separator. An empty prefix yields just the name.
+/// Joins a directory prefix and a basename with the platform separator
+/// without normalizing. The prefix must already be normalized. An empty prefix
+/// yields just the name; a prefix with a trailing separator does not gain a
+/// second one.
 pub fn joinRel(allocator: Allocator, parent: []const u8, name: []const u8) Allocator.Error![]u8 {
     if (parent.len == 0) return allocator.dupe(u8, name);
-    const out = try allocator.alloc(u8, parent.len + 1 + name.len);
+    if (name.len == 0) return allocator.dupe(u8, parent);
+
+    const needs_sep = parent[parent.len - 1] != path.sep;
+    const out = try allocator.alloc(u8, parent.len + @intFromBool(needs_sep) + name.len);
     @memcpy(out[0..parent.len], parent);
-    out[parent.len] = path.sep;
-    @memcpy(out[parent.len + 1 ..], name);
+    var index = parent.len;
+    if (needs_sep) {
+        out[index] = path.sep;
+        index += 1;
+    }
+    @memcpy(out[index..], name);
     return out;
+}
+
+test "joinRel handles empty and trailing separators" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const p1 = try joinRel(a, "", "a");
+    defer a.free(p1);
+    try testing.expectEqualStrings("a", p1);
+
+    const expected = [3]u8{ 'x', path.sep, 'a' };
+    const p2 = try joinRel(a, "x", "a");
+    defer a.free(p2);
+    try testing.expectEqualSlices(u8, &expected, p2);
+
+    const parent_with_sep = [2]u8{ 'x', path.sep };
+    const p3 = try joinRel(a, &parent_with_sep, "a");
+    defer a.free(p3);
+    try testing.expectEqualSlices(u8, &expected, p3);
 }

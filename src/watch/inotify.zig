@@ -16,6 +16,7 @@ const mapping = @import("mapping.zig");
 const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
 const snapshot_mod = @import("snapshot.zig");
+const types = @import("../walk/types.zig");
 
 pub const Config = struct {
     recursive: bool = true,
@@ -252,7 +253,7 @@ pub const Inotify = struct {
 
         if (ev.mask & linux.IN.MOVED_FROM != 0) {
             if (!self.nameAccepted(name)) return;
-            const old_rel = try path.join(self.allocator, &.{ rel_dir, name });
+            const old_rel = try types.joinRel(self.allocator, rel_dir, name);
             errdefer self.allocator.free(old_rel);
 
             if (ev.mask & linux.IN.ISDIR != 0) self.removeWatchTree(old_rel) catch {};
@@ -268,7 +269,7 @@ pub const Inotify = struct {
         }
 
         if (ev.mask & linux.IN.MOVED_TO != 0) {
-            const new_rel = try path.join(self.allocator, &.{ rel_dir, name });
+            const new_rel = try types.joinRel(self.allocator, rel_dir, name);
             const deliver = self.nameAccepted(name) and self.deliverEvent(name, ev.mask);
 
             if (self.pending.fetchRemove(ev.cookie)) |kv| {
@@ -281,7 +282,7 @@ pub const Inotify = struct {
                 try self.putSnapshot(new_rel, kindFromMask(ev.mask));
                 try self.queue.push(.renamed, new_rel, old_path);
                 if (ev.mask & linux.IN.ISDIR != 0) {
-                    const abs = try path.join(self.allocator, &.{ self.root_abs, new_rel });
+                    const abs = try types.joinRel(self.allocator, self.root_abs, new_rel);
                     defer self.allocator.free(abs);
                     self.addWatchTree(abs, new_rel, false, 0) catch {};
                 }
@@ -294,7 +295,7 @@ pub const Inotify = struct {
             }
             try self.putSnapshot(new_rel, kindFromMask(ev.mask));
             if (ev.mask & linux.IN.ISDIR != 0) {
-                const abs = try path.join(self.allocator, &.{ self.root_abs, new_rel });
+                const abs = try types.joinRel(self.allocator, self.root_abs, new_rel);
                 defer self.allocator.free(abs);
                 // A directory moved in from outside the watched tree is new
                 // to this watcher, so report its existing children as created.
@@ -306,14 +307,14 @@ pub const Inotify = struct {
 
         if (ev.mask & linux.IN.CREATE != 0) {
             if (!self.nameAccepted(name)) return;
-            const rel = try path.join(self.allocator, &.{ rel_dir, name });
+            const rel = try types.joinRel(self.allocator, rel_dir, name);
             if (!self.deliverEvent(name, ev.mask)) {
                 self.allocator.free(rel);
                 return;
             }
             try self.putSnapshot(rel, kindFromMask(ev.mask));
             if (ev.mask & linux.IN.ISDIR != 0) {
-                const abs = try path.join(self.allocator, &.{ self.root_abs, rel });
+                const abs = try types.joinRel(self.allocator, self.root_abs, rel);
                 defer self.allocator.free(abs);
                 self.addWatchTree(abs, rel, true, 0) catch {};
             }
@@ -323,7 +324,7 @@ pub const Inotify = struct {
 
         if (ev.mask & linux.IN.DELETE != 0) {
             if (!self.nameAccepted(name)) return;
-            const rel = try path.join(self.allocator, &.{ rel_dir, name });
+            const rel = try types.joinRel(self.allocator, rel_dir, name);
             self.removeSnapshotTree(rel);
             if (!self.deliverEvent(name, ev.mask)) {
                 self.allocator.free(rel);
@@ -336,7 +337,7 @@ pub const Inotify = struct {
         if (ev.mask & (linux.IN.MODIFY | linux.IN.ATTRIB | linux.IN.CLOSE_WRITE) != 0) {
             if (!self.nameAccepted(name)) return;
             if (!self.deliverEvent(name, ev.mask)) return;
-            try self.queue.push(.modified, try path.join(self.allocator, &.{ rel_dir, name }), null);
+            try self.queue.push(.modified, try types.joinRel(self.allocator, rel_dir, name), null);
             return;
         }
 
@@ -346,7 +347,7 @@ pub const Inotify = struct {
         }
 
         if (self.nameAccepted(name) and self.deliverEvent(name, ev.mask)) {
-            try self.queue.push(.other, try path.join(self.allocator, &.{ rel_dir, name }), null);
+            try self.queue.push(.other, try types.joinRel(self.allocator, rel_dir, name), null);
         }
     }
 
@@ -387,9 +388,9 @@ pub const Inotify = struct {
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
             if (!self.nameAccepted(entry.name)) continue;
-            const child_abs = try path.join(self.allocator, &.{ abs_dir, entry.name });
+            const child_abs = try types.joinRel(self.allocator, abs_dir, entry.name);
             defer self.allocator.free(child_abs);
-            const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
+            const child_rel = try types.joinRel(self.allocator, rel_dir, entry.name);
             defer self.allocator.free(child_rel);
             // Keep the snapshot aligned with the delivered event set so
             // `rescan` does not report filtered-out paths as created/deleted.

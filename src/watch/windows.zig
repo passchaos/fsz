@@ -23,6 +23,7 @@ const mapping = @import("mapping.zig");
 const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
 const snapshot_mod = @import("snapshot.zig");
+const types = @import("../walk/types.zig");
 const sys = @import("windows_sys.zig");
 
 pub const supported = builtin.os.tag == .windows;
@@ -411,7 +412,7 @@ pub const WindowsWatcher = struct {
         while (try it.next(self.io)) |entry| {
             if (!self.nameAccepted(entry.name)) continue;
 
-            const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
+            const child_rel = try types.joinRel(self.allocator, rel_dir, entry.name);
             defer self.allocator.free(child_rel);
             if (entry.kind == .directory or
                 mapping.fileMatches(self.file_filter, self.extensions, entry.name))
@@ -420,7 +421,7 @@ pub const WindowsWatcher = struct {
             }
 
             if (entry.kind != .directory or !self.recursive) continue;
-            const child_abs = try path.join(self.allocator, &.{ abs_dir, entry.name });
+            const child_abs = try types.joinRel(self.allocator, abs_dir, entry.name);
             defer self.allocator.free(child_abs);
             try self.snapshotTree(child_abs, child_rel, depth + 1);
         }
@@ -431,7 +432,7 @@ pub const WindowsWatcher = struct {
     /// whole subtree is snapshotted so a moved-in directory is not reported as
     /// a set of new files by a later `rescan`.
     fn snapshotName(self: *WindowsWatcher, name: []const u8, recurse: bool) !void {
-        const abs = try path.join(self.allocator, &.{ self.root_abs, name });
+        const abs = try types.joinRel(self.allocator, self.root_abs, name);
         defer self.allocator.free(abs);
 
         const st = Io.Dir.cwd().statFile(self.io, abs, .{ .follow_symlinks = false }) catch |err| switch (err) {

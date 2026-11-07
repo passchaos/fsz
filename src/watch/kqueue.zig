@@ -19,6 +19,7 @@ const mapping = @import("mapping.zig");
 const path = @import("../path.zig");
 const rescan_impl = @import("rescan.zig");
 const snapshot_mod = @import("snapshot.zig");
+const types = @import("../walk/types.zig");
 const sys = @import("kqueue_sys.zig");
 
 pub const supported = switch (builtin.os.tag) {
@@ -246,7 +247,7 @@ pub const Kqueue = struct {
                     // Atomic replacement (write temp + rename over the target)
                     // makes the old descriptor report a rename/delete even
                     // though the path still exists. Re-stat before deciding.
-                    const abs = try path.join(self.allocator, &.{ self.root_abs, rel });
+                    const abs = try types.joinRel(self.allocator, self.root_abs, rel);
                     defer self.allocator.free(abs);
                     const still_there = blk: {
                         _ = Io.Dir.cwd().statFile(self.io, abs, .{}) catch break :blk false;
@@ -288,7 +289,7 @@ pub const Kqueue = struct {
     /// Re-scans the direct children of `rel`, updates watches and the snapshot,
     /// and enqueues created/deleted events. Renames appear as delete + create.
     fn refreshDir(self: *Kqueue, rel: []const u8) !void {
-        const abs = try path.join(self.allocator, &.{ self.root_abs, rel });
+        const abs = try types.joinRel(self.allocator, self.root_abs, rel);
         defer self.allocator.free(abs);
 
         var current: std.StringHashMap(Io.File.Kind) = .init(self.allocator);
@@ -304,7 +305,7 @@ pub const Kqueue = struct {
         while (try it.next(self.io)) |entry| {
             if (!self.nameAccepted(entry.name)) continue;
             if (entry.kind != .directory and !self.fileAccepted(entry.name)) continue;
-            const child_rel = try path.join(self.allocator, &.{ rel, entry.name });
+            const child_rel = try types.joinRel(self.allocator, rel, entry.name);
             if (current.contains(child_rel)) {
                 self.allocator.free(child_rel);
                 continue;
@@ -351,7 +352,7 @@ pub const Kqueue = struct {
             const kind = current.get(child) orelse continue;
             try self.putSnapshot(child, kind);
 
-            const child_abs = try path.join(self.allocator, &.{ self.root_abs, child });
+            const child_abs = try types.joinRel(self.allocator, self.root_abs, child);
             defer self.allocator.free(child_abs);
             if (kind == .directory) {
                 if (self.recursive) {
@@ -390,9 +391,9 @@ pub const Kqueue = struct {
         while (try it.next(self.io)) |entry| {
             if (!self.nameAccepted(entry.name)) continue;
 
-            const child_abs = try path.join(self.allocator, &.{ abs_dir, entry.name });
+            const child_abs = try types.joinRel(self.allocator, abs_dir, entry.name);
             defer self.allocator.free(child_abs);
-            const child_rel = try path.join(self.allocator, &.{ rel_dir, entry.name });
+            const child_rel = try types.joinRel(self.allocator, rel_dir, entry.name);
             defer self.allocator.free(child_rel);
 
             // Keep the snapshot aligned with the delivered event set so
