@@ -40,8 +40,9 @@ pub const CopyOptions = struct {
     /// destination shares data extents copy-on-write; unsupported filesystems
     /// fall back to the normal path.
     reflink: bool = false,
-    /// Copy extended attributes best-effort on Linux. Unsupported filesystems
-    /// and denied attributes are counted in `CopyStats.xattr_skipped`.
+    /// Copy extended attributes best-effort on Linux, including symlink
+    /// attributes via the `l*xattr` syscalls. Unsupported filesystems and
+    /// denied attributes are counted in `CopyStats.xattr_skipped`.
     preserve_xattrs: bool = false,
     /// Recursion guard for followed symlinks.
     max_depth: usize = 256,

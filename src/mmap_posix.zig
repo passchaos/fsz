@@ -76,28 +76,42 @@ pub fn syncRange(memory: []align(page_size) u8, offset: usize, len: usize) !void
 }
 
 pub fn advise(memory: []align(page_size) u8, advice: Advice) !void {
-    if (comptime builtin.os.tag != .linux) return error.Unsupported;
-    try std.posix.madvise(memory.ptr, memory.len, adviceValue(advice));
+    const value = adviceValue(advice) orelse return error.Unsupported;
+    try std.posix.madvise(memory.ptr, memory.len, value);
 }
 
-fn adviceValue(advice: Advice) u32 {
-    return switch (advice) {
-        .normal => std.posix.MADV.NORMAL,
-        .random => std.posix.MADV.RANDOM,
-        .sequential => std.posix.MADV.SEQUENTIAL,
-        .will_need => std.posix.MADV.WILLNEED,
-        .dont_need => std.posix.MADV.DONTNEED,
-        .dont_fork => std.posix.MADV.DONTFORK,
-        .do_fork => std.posix.MADV.DOFORK,
-        .mergeable => std.posix.MADV.MERGEABLE,
-        .unmergeable => std.posix.MADV.UNMERGEABLE,
-        .hugepage => std.posix.MADV.HUGEPAGE,
-        .no_hugepage => std.posix.MADV.NOHUGEPAGE,
-        .dont_dump => std.posix.MADV.DONTDUMP,
-        .do_dump => std.posix.MADV.DODUMP,
-        .wipe_on_fork => std.posix.MADV.WIPEONFORK,
-        .keep_on_fork => std.posix.MADV.KEEPONFORK,
-        .cold => std.posix.MADV.COLD,
-        .pageout => std.posix.MADV.PAGEOUT,
+fn adviceValue(advice: Advice) ?u32 {
+    const has_madvise = switch (builtin.os.tag) {
+        .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly, .illumos => true,
+        else => false,
     };
+    if (comptime !has_madvise) return null;
+
+    switch (advice) {
+        .normal => return std.posix.MADV.NORMAL,
+        .random => return std.posix.MADV.RANDOM,
+        .sequential => return std.posix.MADV.SEQUENTIAL,
+        .will_need => return std.posix.MADV.WILLNEED,
+        .dont_need => return std.posix.MADV.DONTNEED,
+        else => {},
+    }
+
+    if (comptime builtin.os.tag == .linux) {
+        return switch (advice) {
+            .dont_fork => std.posix.MADV.DONTFORK,
+            .do_fork => std.posix.MADV.DOFORK,
+            .mergeable => std.posix.MADV.MERGEABLE,
+            .unmergeable => std.posix.MADV.UNMERGEABLE,
+            .hugepage => std.posix.MADV.HUGEPAGE,
+            .no_hugepage => std.posix.MADV.NOHUGEPAGE,
+            .dont_dump => std.posix.MADV.DONTDUMP,
+            .do_dump => std.posix.MADV.DODUMP,
+            .wipe_on_fork => std.posix.MADV.WIPEONFORK,
+            .keep_on_fork => std.posix.MADV.KEEPONFORK,
+            .cold => std.posix.MADV.COLD,
+            .pageout => std.posix.MADV.PAGEOUT,
+            else => null,
+        };
+    }
+    return null;
 }

@@ -28,6 +28,27 @@ pub const Iterator = struct {
         /// Kind reported by the directory iterator. May be `.unknown` on
         /// filesystems that do not provide `d_type`.
         kind: Io.File.Kind,
+        chunk_index: usize,
+    };
+
+    const Chunk = struct {
+        memory: []u8,
+        used: usize = 0,
+        live: usize = 0,
+    };
+
+    const Loaded = struct {
+        names: std.ArrayList(Name),
+        chunks: std.ArrayList(Chunk),
+
+        fn deinit(self: *Loaded, allocator: Allocator) void {
+            for (self.chunks.items) |chunk| {
+                if (chunk.memory.len > 0) allocator.free(chunk.memory);
+            }
+            self.chunks.deinit(allocator);
+            self.names.deinit(allocator);
+            self.* = .{ .names = .empty, .chunks = .empty };
+        }
     };
 
     const Frame = struct {
@@ -35,8 +56,11 @@ pub const Iterator = struct {
         /// Owned relative prefix for entries in this directory (empty at the
         /// root).
         rel_dir: []u8,
-        /// Owned basenames sorted bytewise; consumed names are freed.
+        /// Owned basenames sorted bytewise, allocated from `chunks`.
         names: std.ArrayList(Name),
+        /// Name storage chunks; a chunk is freed when all of its names are
+        /// consumed.
+        chunks: std.ArrayList(Chunk),
         index: usize,
         /// Depth of the directory itself; its entries have `depth + 1`.
         depth: usize,
@@ -47,7 +71,8 @@ pub const Iterator = struct {
     /// the next `next`/`nextBorrowed` call or `deinit`.
     pub fn nextBorrowed(self: *Iterator) !?types.BorrowedEntry {
         while (self.stack.items.len > 0) {
-            var top = &self.stack.items[self.stack.items.len - 1];
+            const frame_index = self.stack.items.len - 1;
+            var top = &self.stack.items[frame_index];
             if (top.index >= top.names.items.len) {
                 self.popFrame();
                 continue;
@@ -56,7 +81,9 @@ pub const Iterator = struct {
             const item = top.names.items[top.index];
             top.index += 1;
             const name = item.name;
-            defer self.allocator.free(name);
+            // Release after this iteration. `pushChild` may move the frame,
+            // so release through the stable stack index.
+            defer self.releaseName(&self.stack.items[frame_index], item);
 
             if (self.options.skip_hidden and name[0] == '.') continue;
 
@@ -170,6 +197,17 @@ pub const Iterator = struct {
         };
     }
 
+    fn releaseName(self: *Iterator, frame: *Frame, item: Name) void {
+        const chunk = &frame.chunks.items[item.chunk_index];
+        std.debug.assert(chunk.live > 0);
+        chunk.live -= 1;
+        if (chunk.live == 0 and chunk.memory.len > 0) {
+            self.allocator.free(chunk.memory);
+            chunk.memory = &.{};
+            chunk.used = 0;
+        }
+    }
+
     fn setPath(self: *Iterator, rel_dir: []const u8, name: []const u8) !void {
         self.path_buf.clearRetainingCapacity();
         if (rel_dir.len > 0) {
@@ -220,20 +258,20 @@ pub const Iterator = struct {
         const child_rel = try self.allocator.dupe(u8, rel);
         errdefer self.allocator.free(child_rel);
 
-        var names = try loadNames(self.allocator, child, self.io);
-        errdefer {
-            for (names.items) |item| self.allocator.free(item.name);
-            names.deinit(self.allocator);
-        }
+        var loaded = try loadNames(self.allocator, child, self.io);
+        errdefer loaded.deinit(self.allocator);
 
         try self.stack.append(self.allocator, .{
             .dir = child,
             .rel_dir = child_rel,
-            .names = names,
+            .names = loaded.names,
+            .chunks = loaded.chunks,
             .index = 0,
             .depth = depth,
             .cycle_key = cycle_key,
         });
+        loaded.names = .empty;
+        loaded.chunks = .empty;
     }
 
     fn popFrame(self: *Iterator) void {
@@ -243,8 +281,12 @@ pub const Iterator = struct {
             self.allocator.free(key);
         }
         frame.dir.close(self.io);
-        // Names before `index` were consumed and freed by `next`.
-        for (frame.names.items[frame.index..]) |item| self.allocator.free(item.name);
+        // Consumed names have already released their chunks. Free any chunks
+        // that still contain pending names.
+        for (frame.chunks.items) |chunk| {
+            if (chunk.memory.len > 0) self.allocator.free(chunk.memory);
+        }
+        frame.chunks.deinit(self.allocator);
         frame.names.deinit(self.allocator);
         self.allocator.free(frame.rel_dir);
     }
@@ -288,41 +330,80 @@ pub fn iterate(
         } else |_| {}
     }
 
-    var names = try loadNames(allocator, root, io);
-    errdefer {
-        for (names.items) |item| allocator.free(item.name);
-        names.deinit(allocator);
-    }
+    var loaded = try loadNames(allocator, root, io);
+    errdefer loaded.deinit(allocator);
     const rel_dir = try allocator.dupe(u8, "");
     errdefer allocator.free(rel_dir);
 
     try self.stack.append(allocator, .{
         .dir = root,
         .rel_dir = rel_dir,
-        .names = names,
+        .names = loaded.names,
+        .chunks = loaded.chunks,
         .index = 0,
         .depth = 0,
         .cycle_key = null,
     });
+    loaded.names = .empty;
+    loaded.chunks = .empty;
     return self;
 }
 
-fn loadNames(allocator: Allocator, dir: Io.Dir, io: Io) !std.ArrayList(Iterator.Name) {
+fn loadNames(allocator: Allocator, dir: Io.Dir, io: Io) !Iterator.Loaded {
+    const chunk_size: usize = 4096;
+
     var names: std.ArrayList(Iterator.Name) = .empty;
+    var chunks: std.ArrayList(Iterator.Chunk) = .empty;
     errdefer {
-        for (names.items) |item| allocator.free(item.name);
+        for (chunks.items) |chunk| {
+            if (chunk.memory.len > 0) allocator.free(chunk.memory);
+        }
+        chunks.deinit(allocator);
         names.deinit(allocator);
     }
 
+    var current_chunk: ?usize = null;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.name.len == 0) continue;
-        const name = try allocator.dupe(u8, entry.name);
-        errdefer allocator.free(name);
-        try names.append(allocator, .{ .name = name, .kind = entry.kind });
+        const name_len = entry.name.len;
+
+        var chunk_index = current_chunk orelse blk: {
+            const memory = try allocator.alloc(u8, @max(chunk_size, name_len));
+            chunks.append(allocator, .{ .memory = memory }) catch |err| {
+                allocator.free(memory);
+                return err;
+            };
+            const index = chunks.items.len - 1;
+            current_chunk = index;
+            break :blk index;
+        };
+
+        var chunk = &chunks.items[chunk_index];
+        if (chunk.used + name_len > chunk.memory.len) {
+            const memory = try allocator.alloc(u8, @max(chunk_size, name_len));
+            chunks.append(allocator, .{ .memory = memory }) catch |err| {
+                allocator.free(memory);
+                return err;
+            };
+            chunk_index = chunks.items.len - 1;
+            current_chunk = chunk_index;
+            chunk = &chunks.items[chunk_index];
+        }
+
+        const start = chunk.used;
+        @memcpy(chunk.memory[start .. start + name_len], entry.name);
+        chunk.used += name_len;
+        chunk.live += 1;
+        try names.append(allocator, .{
+            .name = chunk.memory[start .. start + name_len],
+            .kind = entry.kind,
+            .chunk_index = chunk_index,
+        });
     }
+
     std.mem.sort(Iterator.Name, names.items, {}, lessThanName);
-    return names;
+    return .{ .names = names, .chunks = chunks };
 }
 
 fn lessThanName(_: void, lhs: Iterator.Name, rhs: Iterator.Name) bool {

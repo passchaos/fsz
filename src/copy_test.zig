@@ -111,6 +111,47 @@ test "reflink copy preserves content when supported" {
     try testing.expectEqualStrings("reflink payload", data);
 }
 
+test "symlink timestamps are preserved on Linux" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+
+    try tmp.dir.symLink(io, "target", "link", .{});
+
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    const abs = try std.fs.path.join(a, &.{ path_buf[0..n], "link" });
+    defer a.free(abs);
+    const abs_z = try a.dupeZ(u8, abs);
+    defer a.free(abs_z);
+
+    const stamp: i96 = 1_600_000_000_123_456_789;
+    const sec: isize = @intCast(@divFloor(stamp, std.time.ns_per_s));
+    const nsec: isize = @intCast(@mod(stamp, std.time.ns_per_s));
+    const utime_omit: isize = (1 << 30) - 2;
+    const times = [2]std.os.linux.timespec{
+        .{ .sec = 0, .nsec = utime_omit },
+        .{ .sec = sec, .nsec = nsec },
+    };
+    const rc = std.os.linux.utimensat(
+        std.os.linux.AT.FDCWD,
+        abs_z.ptr,
+        &times,
+        std.os.linux.AT.SYMLINK_NOFOLLOW,
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+
+    _ = try copy.copyTree(a, io, tmp.dir, "link", tmp.dir, "link-copy", .{
+        .preserve_times = true,
+    });
+
+    const src = try tmp.dir.statFile(io, "link", .{ .follow_symlinks = false });
+    const dst = try tmp.dir.statFile(io, "link-copy", .{ .follow_symlinks = false });
+    try testing.expectEqual(src.mtime.nanoseconds, dst.mtime.nanoseconds);
+}
+
 test "xattr copy preserves user attributes when supported" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

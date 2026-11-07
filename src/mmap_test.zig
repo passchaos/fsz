@@ -287,7 +287,11 @@ test "advise applies or degrades explicitly" {
 
     var map = try Map.openReadOnly(io, abs);
     defer map.deinit();
-    if (comptime builtin.os.tag == .linux) {
+    const supported = switch (builtin.os.tag) {
+        .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly, .illumos => true,
+        else => false,
+    };
+    if (comptime supported) {
         try map.advise(.normal);
         try map.advise(.sequential);
         try map.advise(.will_need);

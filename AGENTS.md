@@ -124,7 +124,9 @@ steps over one giant file.
   best-effort.
 - `copy.copyTree` copies to exactly `dst_path`; it does not append a basename.
   `hardlinks = .link` falls back to a byte copy and reports both counters.
-  `sparse` and `preserve_xattrs` are Linux-first, best-effort, and counted in
+  `sparse` uses Linux `copy_file_range` when available; `preserve_xattrs`
+  includes symlink `l*xattr`; `preserve_times` includes Linux symlink mtimes.
+  These are best-effort and counted in
   `CopyStats.sparse_bytes`/`xattrs`/`xattr_skipped`.
 - `path.isSubpath` is strict (equal paths are false) and bounded to 256
   components; `glob.matches` keeps its historical unescaped behavior while

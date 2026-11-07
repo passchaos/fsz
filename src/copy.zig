@@ -10,8 +10,11 @@
 //! not support them.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const linux = std.os.linux;
+const types = @import("walk/types.zig");
 const sparse_copy = @import("copy/sparse.zig");
 const reflink_copy = @import("copy/reflink.zig");
 const xattr_copy = @import("copy/xattr.zig");
@@ -62,7 +65,7 @@ pub fn copyTree(
     switch (st.kind) {
         .directory => try copyDir(&ctx, src_dir, src_path, dst_dir, dst_path, st, 0),
         .file => try copyFile(&ctx, src_dir, src_path, dst_dir, dst_path, st),
-        .sym_link => try copySymlink(&ctx, src_dir, src_path, dst_dir, dst_path, 0),
+        .sym_link => try copySymlink(&ctx, src_dir, src_path, dst_dir, dst_path, st, 0),
         else => ctx.stats.skipped += 1,
     }
     return ctx.stats;
@@ -132,7 +135,7 @@ fn copyDir(
         switch (entry.kind) {
             .directory => try copyDir(ctx, src_child, entry.name, dst_child, entry.name, st, depth + 1),
             .file => try copyFile(ctx, src_child, entry.name, dst_child, entry.name, st),
-            .sym_link => try copySymlink(ctx, src_child, entry.name, dst_child, entry.name, depth + 1),
+            .sym_link => try copySymlink(ctx, src_child, entry.name, dst_child, entry.name, st, depth + 1),
             else => ctx.stats.skipped += 1,
         }
     }
@@ -278,12 +281,41 @@ fn setFileTimes(ctx: *Context, parent: Io.Dir, name: []const u8, mtime: Io.Times
     });
 }
 
+fn setSymlinkTimes(ctx: *Context, parent: Io.Dir, name: []const u8, mtime: Io.Timestamp) !void {
+    if (comptime builtin.os.tag != .linux) return;
+
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try parent.realPath(ctx.io, &buf);
+    const abs = try types.joinRel(ctx.allocator, buf[0..len], name);
+    defer ctx.allocator.free(abs);
+    const abs_z = try ctx.allocator.dupeZ(u8, abs);
+    defer ctx.allocator.free(abs_z);
+
+    const ns: i96 = mtime.nanoseconds;
+    const sec: isize = @intCast(@divFloor(ns, std.time.ns_per_s));
+    const nsec: isize = @intCast(@mod(ns, std.time.ns_per_s));
+    const utime_omit: isize = (1 << 30) - 2;
+    const times = [2]linux.timespec{
+        .{ .sec = 0, .nsec = utime_omit },
+        .{ .sec = sec, .nsec = nsec },
+    };
+    const rc = linux.utimensat(linux.AT.FDCWD, abs_z.ptr, &times, linux.AT.SYMLINK_NOFOLLOW);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .OPNOTSUPP, .NOSYS => return error.Unsupported,
+        .ACCES, .PERM => return error.AccessDenied,
+        .NOENT => return error.FileNotFound,
+        else => return error.Unexpected,
+    }
+}
+
 fn copySymlink(
     ctx: *Context,
     src_parent: Io.Dir,
     src_name: []const u8,
     dst_parent: Io.Dir,
     dst_name: []const u8,
+    src_stat: Io.File.Stat,
     depth: usize,
 ) anyerror!void {
     switch (ctx.options.symlinks) {
@@ -331,8 +363,19 @@ fn copySymlink(
     try dst_parent.symLink(ctx.io, target, dst_name, .{ .is_directory = target_is_dir });
     ctx.stats.symlinks += 1;
     if (ctx.options.preserve_xattrs) {
-        // Symlink xattrs need llistxattr/lgetxattr/lsetxattr; not implemented.
-        ctx.stats.xattr_skipped += 1;
+        const outcome = try xattr_copy.copySymlink(
+            ctx.allocator,
+            ctx.io,
+            src_parent,
+            src_name,
+            dst_parent,
+            dst_name,
+        );
+        ctx.stats.xattrs += outcome.copied;
+        ctx.stats.xattr_skipped += outcome.skipped;
+    }
+    if (ctx.options.preserve_times) {
+        try setSymlinkTimes(ctx, dst_parent, dst_name, src_stat.mtime);
     }
 }
 

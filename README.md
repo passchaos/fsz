@@ -317,25 +317,28 @@ try fsz.copy.removeTree(io, dst_dir, "backup", .{});
 `copyTree` copies the object at `src_path` to exactly `dst_path`; existing
 destination directories are merged. Symlink policies are `.copy`, `.skip`,
 and `.follow`. Followed directory cycles are cut by canonical path.
-`preserve_times` copies file and directory mtimes. `hardlinks = .link` tries a
-platform hard link for regular files and falls back to a byte copy when the
+`preserve_times` copies file, directory, and (on Linux) symlink mtimes.
+`hardlinks = .link` tries a platform hard link for regular files and falls back
+to a byte copy when the
 filesystem rejects it; `CopyStats.hardlinks` and
 `CopyStats.hardlink_fallbacks` report both outcomes. Hard-linked files share
 the source inode, so mode, timestamps, and xattrs are inherently shared.
 
 `sparse = true` uses Linux `SEEK_DATA`/`SEEK_HOLE` to recreate holes instead of
-writing zeroes. `CopyStats.sparse_bytes` counts source bytes represented as
-holes. Filesystems without the seek extensions fall back to a normal byte copy
-with `sparse_bytes == 0`.
+writing zeroes. Data extents use `copy_file_range` when available, with
+positional I/O as the fallback. `CopyStats.sparse_bytes` counts source bytes
+represented as holes. Filesystems without the seek extensions fall back to a
+normal byte copy with `sparse_bytes == 0`.
 
 `reflink = true` tries a Linux `FICLONE` copy-on-write clone before sparse or
 byte copying. `CopyStats.reflinks` counts successful clones; filesystems or
 cross-device copies that do not support reflinks fall back to the normal path.
 
 `preserve_xattrs = true` copies Linux extended attributes via
-`listxattr`/`getxattr`/`setxattr`. Unsupported filesystems, denied attributes,
-and unsupported symlink xattrs increment `CopyStats.xattr_skipped` instead of
-failing the copy; `CopyStats.xattrs` counts attributes written.
+`listxattr`/`getxattr`/`setxattr` for regular files and directories, and
+`llistxattr`/`lgetxattr`/`lsetxattr` for symlinks. Unsupported filesystems and
+denied attributes increment `CopyStats.xattr_skipped` instead of failing the
+copy; `CopyStats.xattrs` counts attributes written.
 
 ### Paths, globs, and mappings
 
@@ -362,8 +365,9 @@ failing the copy; `CopyStats.xattrs` counts attributes written.
   `Map.resize(new_len)` is limited to writable maps covering the whole file
   and returns `error.InvalidResize` for window maps. Growing extends the file
   before remapping; shrinking remaps before truncating.
-  `Map.advise(Advice)` maps to Linux `madvise`; other platforms return
-  `error.Unsupported`.
+  `Map.advise(Advice)` maps common advice (`normal`, `random`, `sequential`,
+  `will_need`, `dont_need`) to POSIX `madvise` on Linux/macOS/BSD; Linux-only
+  advice returns `error.Unsupported` on other platforms.
 
 ## Limitations / deferred
 
@@ -408,8 +412,10 @@ failing the copy; `CopyStats.xattrs` counts attributes written.
 - `watch` debouncing is leading-edge: the first event for a path is delivered
   and later events for the same path inside the window are dropped, including
   a different kind for the same path. Overflow markers bypass filters.
-- `copy` preserves timestamps for regular files and directories, not
-  symlinks. Hard-link attempts fall back to copying on any link error.
+- `copy` preserves timestamps for regular files and directories; Linux also
+  preserves symlink mtimes and copies symlink xattrs best-effort via the
+  `l*xattr` syscalls. Hard-link attempts fall back to copying on any link
+  error.
 - `atomic.fallback_copy` is a last-resort path; because the temporary file is
   already in the target directory, a genuine `error.CrossDevice` should not
   normally occur. It exists for callers/tests that observe that error.
@@ -436,7 +442,7 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-Current suite: 123 unit tests + 7 integration tests (130 total) in Debug,
+Current suite: 124 unit tests + 7 integration tests (131 total) in Debug,
 ReleaseSafe, and ReleaseFast, plus fuzz smoke tests for `glob` and `path`.
 `zig build check-cross` compiles the library, unit tests, and integration
 tests for `aarch64-macos`, `x86_64-windows-gnu`, `x86_64-linux-gnu`,

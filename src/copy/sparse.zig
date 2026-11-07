@@ -76,6 +76,7 @@ pub fn copy(
     var sparse_bytes: u64 = 0;
     var pos: u64 = 0;
     var buffer: [copy_chunk]u8 = undefined;
+    var use_copy_range = true;
 
     while (pos < size) {
         const data_off = (seek(src, pos, seek_data) catch |err| switch (err) {
@@ -97,6 +98,37 @@ pub fn copy(
 
         var off = data_off;
         while (off < end) {
+            if (use_copy_range) {
+                var in_off: i64 = @intCast(off);
+                var out_off: i64 = @intCast(off);
+                const want: usize = @intCast(@min(
+                    end - off,
+                    @as(u64, std.math.maxInt(usize)),
+                ));
+                const rc = linux.copy_file_range(
+                    src.handle,
+                    &in_off,
+                    atomic.file.handle,
+                    &out_off,
+                    want,
+                    0,
+                );
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) {
+                            use_copy_range = false;
+                        } else {
+                            off += @intCast(rc);
+                            continue;
+                        }
+                    },
+                    .INTR => continue,
+                    // Cross-device, unsupported filesystems, and other
+                    // kernel limitations fall back to positional I/O.
+                    else => use_copy_range = false,
+                }
+            }
+
             const want: usize = @intCast(@min(end - off, buffer.len));
             const got = try src.readPositionalAll(io, buffer[0..want], off);
             if (got == 0) break;
