@@ -42,6 +42,12 @@ pub fn unmap(memory: []align(page_size) const u8) void {
     _ = memory;
 }
 
+pub fn remap(memory: []align(page_size) u8, new_len: usize) ![]align(page_size) u8 {
+    _ = memory;
+    _ = new_len;
+    return error.Unsupported;
+}
+
 pub fn sync(memory: []align(page_size) u8) !void {
     _ = memory;
     return error.Unsupported;

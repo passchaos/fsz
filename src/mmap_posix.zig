@@ -46,6 +46,23 @@ pub fn unmap(memory: []align(page_size) const u8) void {
     std.posix.munmap(memory);
 }
 
+/// Resizes an existing mapping in place when the platform supports it.
+/// Linux uses `mremap`; other POSIX targets fall back to unmap + mmap in the
+/// caller. The file length must already be adjusted for the requested size.
+pub fn remap(memory: []align(page_size) u8, new_len: usize) ![]align(page_size) u8 {
+    if (comptime builtin.os.tag != .linux) {
+        return error.Unsupported;
+    } else {
+        return std.posix.mremap(
+            memory.ptr,
+            memory.len,
+            new_len,
+            .{ .MAYMOVE = true },
+            null,
+        );
+    }
+}
+
 pub fn sync(memory: []align(page_size) u8) !void {
     try std.posix.msync(memory, std.posix.MSF.SYNC);
 }

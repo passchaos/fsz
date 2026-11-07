@@ -86,6 +86,30 @@ test "microbenchmarks" {
     }
 
     {
+        try tmp.dir.writeFile(io, .{ .sub_path = "bench-map.bin", .data = "x" });
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &path_buf);
+        const abs = try fsz.path.join(a, &.{ path_buf[0..n], "bench-map.bin" });
+        defer a.free(abs);
+
+        var file = try tmp.dir.openFile(io, "bench-map.bin", .{ .mode = .read_write });
+        try file.setLength(io, 1 << 20);
+        file.close(io);
+
+        var map = try fsz.mmap.Map.openReadWrite(io, abs);
+        defer map.deinit();
+
+        const iterations: usize = 1_000;
+        const start = nowNs(io);
+        for (0..iterations) |_| {
+            try map.resize(2 << 20);
+            try map.resize(1 << 20);
+        }
+        const total: u64 = @intCast(nowNs(io) - start);
+        std.debug.print("mmap.resize grow/shrink: {d} ns/op\n", .{nsPerOp(total, iterations)});
+    }
+
+    {
         const iterations: usize = 200;
         const start = nowNs(io);
         for (0..iterations) |_| {

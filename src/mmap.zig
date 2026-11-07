@@ -160,13 +160,26 @@ pub const Map = struct {
     }
 
     fn remap(self: *Map, len: usize) !void {
-        if (self.memory) |m| sys.unmap(m);
+        if (len == 0) {
+            if (self.memory) |m| sys.unmap(m);
+            self.memory = null;
+            self.mapped_len = 0;
+            return;
+        }
+
+        if (self.memory) |m| {
+            // `mremap` avoids unmapping and re-faulting the existing pages.
+            // A failure leaves the old mapping intact, so fall back below.
+            if (sys.remap(m, len)) |resized| {
+                self.memory = resized;
+                self.mapped_len = len;
+                return;
+            } else |_| {}
+            sys.unmap(m);
+        }
         self.memory = null;
         self.mapped_len = 0;
-
-        if (len > 0) {
-            self.memory = try sys.mapMemory(len, true, self.file, 0);
-        }
+        self.memory = try sys.mapMemory(len, true, self.file, 0);
         self.mapped_len = len;
     }
 
