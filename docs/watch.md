@@ -96,7 +96,7 @@ aid, not a journal:
 
 ## Backend selection
 
-`Backend.auto` selects inotify on Linux, kqueue on macOS/BSD,
+`Backend.auto` selects inotify on Linux, FSEvents on macOS, kqueue on BSD,
 `ReadDirectoryChangesW` on Windows, and polling everywhere else. If the
 native backend cannot be initialized, `.auto` falls back to polling.
 `Backend.poll` forces polling on every platform; requesting a foreign native
@@ -105,6 +105,7 @@ backend returns `error.Unsupported`.
 | Backend | Mechanism | Notes |
 | --- | --- | --- |
 | inotify | Recursive directory watches | Adds watches for new directories; pairs rename cookies; 20 ms rename grace period. |
+| fsevents | CoreServices `FSEventStream` on a private dispatch queue | Recursive by nature and opens no per-path descriptors, so large trees do not exhaust the fd limit. File events report created/removed/modified flags; renames degrade to delete + create. 100 ms stream latency. |
 | kqueue | `EVFILT_VNODE` on directories and files | Directory changes trigger a one-level re-scan that adds/removes watches. Per-file watches are opened only when `kinds.modified` is requested and the path matches `extensions`. Renames are delete + create. |
 | Windows | `ReadDirectoryChangesW` | Uses `bWatchSubtree` for recursion. Pairs `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` when both arrive; a lost old half degrades to a creation. A watcher with a pending overlapped read must not be moved. |
 | polling | Periodic snapshot diff | Compares kind/size/mtime and pairs delete+create by inode as a rename heuristic. |

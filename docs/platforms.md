@@ -5,7 +5,7 @@
 | Platform | `watch` backend | `lock` backend | Runtime status |
 | --- | --- | --- | --- |
 | Linux | inotify (`Backend.inotify`) | OFD `F_OFD_SETLK`/`F_OFD_SETLKW` | Runtime-tested on this host |
-| macOS | kqueue `EVFILT_VNODE` (`Backend.kqueue`) | `flock` | Compile-verified only |
+| macOS | FSEvents (`Backend.fsevents`) | `flock` | Runtime-tested on macOS |
 | FreeBSD / NetBSD / OpenBSD / DragonFlyBSD | kqueue `EVFILT_VNODE` (`Backend.kqueue`) | `flock` | Compile-verified only |
 | Windows | `ReadDirectoryChangesW` (`Backend.windows`) | `LockFileEx`/`UnlockFileEx` | Compile-verified only |
 | Other | polling (`Backend.poll`) | `error.Unsupported` | Not applicable |
@@ -14,15 +14,16 @@
 `error.Unsupported` backend. `durable.syncDir` returns `error.Unsupported` on
 Windows.
 
-The macOS/BSD kqueue and Windows `ReadDirectoryChangesW` watcher backends and
-the macOS/BSD `flock` and Windows `LockFileEx` lock backends are
-compile-verified only on this Linux host. Runtime correctness on those
-platforms is not claimed.
+The BSD kqueue and Windows `ReadDirectoryChangesW` watcher backends and the
+macOS/BSD `flock` and Windows `LockFileEx` lock backends are compile-verified
+only on this Linux host. macOS FSEvents watch runtime behavior is covered by
+`zig build test-watch` on macOS; the rest of the macOS/BSD runtime surface is
+not claimed.
 
 ## Degradation rules
 
-- `watch.Backend.auto` selects inotify on Linux, kqueue on macOS/BSD,
-  `ReadDirectoryChangesW` on Windows, and polling everywhere else. If the
+- `watch.Backend.auto` selects inotify on Linux, FSEvents on macOS, kqueue on
+  BSD, `ReadDirectoryChangesW` on Windows, and polling everywhere else. If the
   native backend cannot be initialized, `.auto` falls back to polling.
 - Requesting a foreign native backend returns `error.Unsupported`.
 - `watch.Backend.poll` works on every platform.

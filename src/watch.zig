@@ -1,9 +1,11 @@
-//! Filesystem watching with native inotify (Linux), kqueue (macOS/BSD) and
-//! ReadDirectoryChangesW (Windows) backends plus a portable polling fallback.
+//! Filesystem watching with native inotify (Linux), FSEvents (macOS),
+//! kqueue (BSD) and ReadDirectoryChangesW (Windows) backends plus a portable
+//! polling fallback.
 //!
-//! Runtime verification: the native Linux inotify backend is tested on this
-//! host. The kqueue and Windows backends are compile-verified only here and
-//! must not be described as runtime-tested.
+//! Runtime verification: the native Linux inotify backend and the macOS
+//! FSEvents backend are tested on their hosts (`zig build test-watch`). The
+//! kqueue and Windows backends are compile-verified only and must not be
+//! described as runtime-tested.
 //!
 //! ```zig
 //! var w = try watch.Watcher.init(alloc, io, "src", .{});
@@ -39,6 +41,12 @@ pub const kqueue = if (kqueue_supported)
     @import("watch/kqueue.zig")
 else
     @import("watch/kqueue_unsupported.zig");
+/// macOS CoreServices FSEvents backend. FSEvents is recursive by nature and
+/// does not open one descriptor per path, so it is the default on macOS.
+pub const fsevents = if (builtin.os.tag == .macos)
+    @import("watch/fsevents.zig")
+else
+    @import("watch/fsevents_unsupported.zig");
 pub const windows = switch (builtin.os.tag) {
     .windows => @import("watch/windows.zig"),
     else => @import("watch/windows_unsupported.zig"),
@@ -51,11 +59,14 @@ pub const KindFilter = filter.KindFilter;
 
 pub const Backend = enum {
     /// Use the native backend on Linux/macOS/BSD/Windows, falling back to
-    /// polling when it is unavailable.
+    /// polling when it is unavailable. macOS prefers FSEvents over kqueue.
     auto,
     /// Require the Linux inotify backend; returns `error.Unsupported`
     /// elsewhere.
     inotify,
+    /// Require the macOS CoreServices FSEvents backend; returns
+    /// `error.Unsupported` elsewhere.
+    fsevents,
     /// Require the macOS/BSD kqueue backend; returns `error.Unsupported`
     /// elsewhere.
     kqueue,
@@ -98,6 +109,7 @@ pub const Options = struct {
 
 const Impl = union(enum) {
     inotify: inotify.Inotify,
+    fsevents: fsevents.Fsevents,
     kqueue: kqueue.Kqueue,
     windows: windows.WindowsWatcher,
     poll: poll.Poll,
@@ -127,6 +139,21 @@ fn initInotify(
     options: Options,
 ) !inotify.Inotify {
     return inotify.Inotify.init(allocator, io, path_str, .{
+        .recursive = options.recursive,
+        .max_queue = options.max_queue,
+        .coalesce = options.coalesce,
+        .rescan_max_entries = options.rescan_max_entries,
+        .extensions = options.extensions,
+    });
+}
+
+fn initFsevents(
+    allocator: Allocator,
+    io: Io,
+    path_str: []const u8,
+    options: Options,
+) !fsevents.Fsevents {
+    return fsevents.Fsevents.init(allocator, io, path_str, .{
         .recursive = options.recursive,
         .max_queue = options.max_queue,
         .coalesce = options.coalesce,
@@ -187,6 +214,10 @@ pub const Watcher = struct {
                 if (comptime builtin.os.tag != .linux) return error.Unsupported;
                 break :blk .{ .inotify = try initInotify(allocator, io, path_str, options) };
             },
+            .fsevents => blk: {
+                if (comptime builtin.os.tag != .macos) return error.Unsupported;
+                break :blk .{ .fsevents = try initFsevents(allocator, io, path_str, options) };
+            },
             .kqueue => blk: {
                 if (comptime !kqueue_supported) return error.Unsupported;
                 break :blk .{ .kqueue = try initKqueue(allocator, io, path_str, options) };
@@ -199,6 +230,13 @@ pub const Watcher = struct {
                 if (comptime builtin.os.tag == .linux) {
                     if (initInotify(allocator, io, path_str, options)) |be| {
                         break :blk .{ .inotify = be };
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {},
+                    }
+                } else if (comptime builtin.os.tag == .macos) {
+                    if (initFsevents(allocator, io, path_str, options)) |be| {
+                        break :blk .{ .fsevents = be };
                     } else |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {},
@@ -267,6 +305,7 @@ pub const Watcher = struct {
     fn nextRaw(self: *Watcher, timeout_ns: u64) !?Event {
         return switch (self.impl) {
             .inotify => |*be| be.next(timeout_ns),
+            .fsevents => |*be| be.next(timeout_ns),
             .kqueue => |*be| be.next(timeout_ns),
             .windows => |*be| be.next(timeout_ns),
             .poll => |*be| be.next(timeout_ns),
@@ -281,6 +320,7 @@ pub const Watcher = struct {
     pub fn rescan(self: *Watcher) !void {
         return switch (self.impl) {
             .inotify => |*be| be.rescan(),
+            .fsevents => |*be| be.rescan(),
             .kqueue => |*be| be.rescan(),
             .windows => |*be| be.rescan(),
             .poll => |*be| be.rescan(),
@@ -291,6 +331,7 @@ pub const Watcher = struct {
         self.debouncer.deinit();
         switch (self.impl) {
             .inotify => |*be| be.deinit(),
+            .fsevents => |*be| be.deinit(),
             .kqueue => |*be| be.deinit(),
             .windows => |*be| be.deinit(),
             .poll => |*be| be.deinit(),
@@ -303,5 +344,9 @@ test {
     // `mapping` is a public namespace rather than a runtime dependency of the
     // facade, so reference it explicitly to include its pure mapping tests.
     _ = @import("watch/mapping.zig");
+    // The backend module is referenced through `fsevents` above, but Zig only
+    // includes tests from files the test build analyzes; on macOS include the
+    // native backend explicitly.
+    if (builtin.os.tag == .macos) _ = @import("watch/fsevents.zig");
     _ = @import("watch_test.zig");
 }

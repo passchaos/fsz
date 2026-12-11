@@ -6,8 +6,8 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 - Zig **0.16.0**, standard library only, no external dependencies
 - Explicit `std.Io` passed by the caller (`std.Io.Dir`, `std.Io.File`)
 - Native OS backends where available, portable fallbacks elsewhere
-- Runtime verification is Linux-only; macOS/BSD and Windows backends are
-  compile-verified and are not claimed to be runtime-tested
+- Runtime verification covers Linux (inotify) and macOS (FSEvents); BSD and
+  Windows backends are compile-verified only.
 
 ## Modules
 
@@ -21,7 +21,7 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | `durable` | `syncFile`, `syncFileData`, `syncDir`, `syncPath` | [Temp and durability](docs/mmap-durable-temp.md#durability) |
 | `mmap` | Whole-file and page-aligned window mappings; `bytes`, `bytesMut`, `flush`, `flushRange`, `resize`, `advise` | [Memory maps](docs/mmap-durable-temp.md#memory-maps) |
 | `lock` | Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout, `setMode` | [Locking](docs/lock.md) |
-| `watch` | Linux inotify, macOS/BSD kqueue, Windows `ReadDirectoryChangesW`, portable polling; bounded queue, filters, overflow marker, `rescan` | [Watching](docs/watch.md) |
+| `watch` | Linux inotify, macOS FSEvents, BSD kqueue, Windows `ReadDirectoryChangesW`, portable polling; bounded queue, filters, overflow marker, `rescan` | [Watching](docs/watch.md) |
 | `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux reflinks/xattrs; recursive remove | [Copy and remove](docs/copy.md) |
 
 ## Quick start
@@ -61,14 +61,14 @@ pub fn main(init: std.process.Init) !void {
 | Platform | `watch` backend | `lock` backend | Runtime status |
 | --- | --- | --- | --- |
 | Linux | inotify (`Backend.inotify`) | OFD `F_OFD_SETLK`/`F_OFD_SETLKW` | Runtime-tested on this host |
-| macOS | kqueue `EVFILT_VNODE` (`Backend.kqueue`) | `flock` | Compile-verified only |
+| macOS | FSEvents (`Backend.fsevents`) | `flock` | Runtime-tested on macOS |
 | FreeBSD / NetBSD / OpenBSD / DragonFlyBSD | kqueue `EVFILT_VNODE` (`Backend.kqueue`) | `flock` | Compile-verified only |
 | Windows | `ReadDirectoryChangesW` (`Backend.windows`) | `LockFileEx`/`UnlockFileEx` | Compile-verified only |
 | Other | polling (`Backend.poll`) | `error.Unsupported` | Not applicable |
 
-`Backend.auto` selects the native backend on Linux, macOS/BSD, and Windows,
-and falls back to polling when it cannot be initialized. Requesting a foreign
-backend returns `error.Unsupported`. See
+`Backend.auto` selects inotify on Linux, FSEvents on macOS, kqueue on BSD, and
+`ReadDirectoryChangesW` on Windows, and falls back to polling when it cannot be
+initialized. Requesting a foreign backend returns `error.Unsupported`. See
 [Platforms and limitations](docs/platforms.md) for the full support matrix,
 degradation rules, and known constraints.
 

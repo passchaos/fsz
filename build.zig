@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .root_module = fsz,
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
+    linkMacFrameworks(unit_tests, target);
     const run_unit_tests = b.addRunArtifact(unit_tests);
     run_unit_tests.has_side_effects = true;
 
@@ -53,6 +54,7 @@ pub fn build(b: *std.Build) void {
             }),
             .filters = if (test_filter) |f| &.{f} else &.{},
         });
+        linkMacFrameworks(mod_test, target);
         const run_mod_test = b.addRunArtifact(mod_test);
         run_mod_test.has_side_effects = true;
         const step = b.step("test-" ++ name, "Run " ++ name ++ " tests");
@@ -76,6 +78,7 @@ pub fn build(b: *std.Build) void {
         .name = "fsz-bench",
         .root_module = bench_module,
     });
+    linkMacFrameworks(bench_tests, target);
     const run_bench = b.addRunArtifact(bench_tests);
     run_bench.has_side_effects = true;
     const bench_step = b.step("bench", "Run ReleaseFast microbenchmarks");
@@ -92,6 +95,7 @@ pub fn build(b: *std.Build) void {
         .root_module = integration_module,
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
+    linkMacFrameworks(integration_tests, target);
     const run_integration_tests = b.addRunArtifact(integration_tests);
     run_integration_tests.has_side_effects = true;
     const integration_step = b.step("test-integration", "Run package integration tests");
@@ -147,5 +151,13 @@ pub fn build(b: *std.Build) void {
             .emit_object = true,
         });
         check_cross.dependOn(&cross_integration_tests.step);
+    }
+}
+
+/// The macOS FSEvents watcher backend links the CoreServices run-loop API.
+fn linkMacFrameworks(compile: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag == .macos) {
+        compile.root_module.linkFramework("CoreServices", .{});
+        compile.root_module.linkFramework("CoreFoundation", .{});
     }
 }
