@@ -12,6 +12,7 @@ pub const mmap = @import("mmap.zig");
 pub const lock = @import("lock.zig");
 pub const watch = @import("watch.zig");
 pub const copy = @import("copy.zig");
+pub const identity = @import("identity.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

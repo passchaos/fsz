@@ -23,6 +23,7 @@ ad-hoc file handling in zkv, kron, vort, pdfz, meridian, zui/zion, and imx.
 | `lock` | Linux OFD/fcntl locks; macOS/BSD `flock`; Windows `LockFileEx`; exclusive/shared, blocking/try/timeout, `setMode` | [Locking](docs/lock.md) |
 | `watch` | Linux inotify, macOS FSEvents, BSD kqueue, Windows `ReadDirectoryChangesW`, portable polling; bounded queue, filters, overflow marker, `rescan` | [Watching](docs/watch.md) |
 | `copy` | Recursive copy with overwrite/mode/time/symlink/hardlink policies; sparse holes; Linux reflinks/xattrs; recursive remove | [Copy and remove](docs/copy.md) |
+| `identity` | Device and inode identity from a borrowed file or a directory-relative path; follows symlinks without reading contents | [File identity](docs/identity.md) |
 
 ## Quick start
 
@@ -79,6 +80,7 @@ degradation rules, and known constraints.
 - [Watching filesystems](docs/watch.md)
 - [Advisory locking](docs/lock.md)
 - [Copy and remove](docs/copy.md)
+- [File identity](docs/identity.md)
 - [Paths and globs](docs/path-glob.md)
 - [Memory maps, temp files, and durability](docs/mmap-durable-temp.md)
 - [Platforms, limitations, and validation](docs/platforms.md)
@@ -92,11 +94,12 @@ zig build test -Doptimize=ReleaseFast
 zig build test-watch          # focused watcher tests
 zig build test-lock           # focused lock tests
 zig build test-path           # any module: test-atomic, test-glob, ...
+zig build test-identity       # focused file identity tests
 zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-On this Linux host the current suite is 135 unit tests (134 pass; the reflink
+On this Linux host the current suite is 147 unit tests (146 pass; the reflink
 test skips when the filesystem does not support `FICLONE`) plus 7 integration
 tests in
 Debug, ReleaseSafe, and ReleaseFast. `zig build check-cross` compiles the

@@ -11,6 +11,7 @@ const module_names = [_][]const u8{
     "lock",
     "watch",
     "copy",
+    "identity",
 };
 
 pub fn build(b: *std.Build) void {
@@ -22,6 +23,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = platformLibC(target),
     });
 
     const lib = b.addLibrary(.{
@@ -51,6 +53,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/" ++ name ++ ".zig"),
                 .target = target,
                 .optimize = optimize,
+                .link_libc = platformLibC(target),
             }),
             .filters = if (test_filter) |f| &.{f} else &.{},
         });
@@ -67,11 +70,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = platformLibC(target),
     });
     const bench_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = platformLibC(target),
     });
     bench_module.addImport("fsz", bench_fsz);
     const bench_tests = b.addTest(.{
@@ -88,6 +93,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("test/integration.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = platformLibC(target),
     });
     integration_module.addImport("fsz", fsz);
     const integration_tests = b.addTest(.{
@@ -124,6 +130,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/root.zig"),
             .target = cross_target,
             .optimize = optimize,
+            .link_libc = platformLibC(cross_target),
         });
         const cross_lib = b.addLibrary(.{
             .name = "fsz-cross-" ++ triple,
@@ -143,6 +150,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/integration.zig"),
             .target = cross_target,
             .optimize = optimize,
+            .link_libc = platformLibC(cross_target),
         });
         cross_integration.addImport("fsz", cross_fsz);
         const cross_integration_tests = b.addTest(.{
@@ -152,6 +160,15 @@ pub fn build(b: *std.Build) void {
         });
         check_cross.dependOn(&cross_integration_tests.step);
     }
+}
+
+/// std.Io handles and the POSIX identity backend use the platform C interfaces.
+/// Keep the normal default on targets that do not require these interfaces.
+fn platformLibC(target: std.Build.ResolvedTarget) ?bool {
+    return switch (target.result.os.tag) {
+        .macos, .freebsd, .netbsd, .openbsd, .dragonfly => true,
+        else => null,
+    };
 }
 
 /// The macOS FSEvents watcher backend links the CoreServices run-loop API.
