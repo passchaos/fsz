@@ -99,7 +99,8 @@ zig build check-cross         # compile-only macOS/Windows/Linux cross checks
 zig build bench               # ReleaseFast microbenchmarks
 ```
 
-On this Linux host the current suite is 147 unit tests (146 pass; the reflink
+On this Linux host the current suite is 135 general unit tests plus 12 focused
+identity tests (146 pass in total; the reflink
 test skips when the filesystem does not support `FICLONE`) plus 7 integration
 tests in
 Debug, ReleaseSafe, and ReleaseFast. `zig build check-cross` compiles the

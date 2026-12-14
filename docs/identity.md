@@ -4,6 +4,10 @@
 for matching a path to an already-open file, recognizing hard links, or avoiding
 writing search output back into an input file.
 
+The package also exposes `dependency.module("identity")` with the same public
+API as the standalone module root. Consumers that need only file identity can
+import that module directly; it does not link the macOS watcher frameworks.
+
 ```zig
 const original = try fsz.identity.fromFile(file, io);
 const candidate = try fsz.identity.fromPath(dir, io, "candidate.txt");
@@ -80,7 +84,8 @@ pointers on every target, so compile-only cross gates analyze the active backend
 even when Linux runtime tests skip.
 
 The Linux acceptance run passed all 12 focused identity tests and the complete
-package gates in Debug, ReleaseSafe and ReleaseFast: 146 unit tests passed, one
+package gates in Debug, ReleaseSafe and ReleaseFast: 134 general unit tests and
+12 identity tests passed, one
 reflink test skipped for filesystem support, and all seven integration tests
 passed. Watcher and lock suites each ran five times across these package and
 focused gates. `check-cross` passed the five configured targets; direct root

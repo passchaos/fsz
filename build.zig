@@ -19,12 +19,21 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const test_filter = b.option([]const u8, "test-filter", "Filter for test names");
 
+    // Consumers that only need metadata identity do not need watcher frameworks.
+    const identity = b.addModule("identity", .{
+        .root_source_file = b.path("src/identity.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = platformLibC(target),
+    });
+
     const fsz = b.addModule("fsz", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = platformLibC(target),
     });
+    fsz.addImport("fsz_identity", identity);
 
     const lib = b.addLibrary(.{
         .name = "fsz",
@@ -62,6 +71,7 @@ pub fn build(b: *std.Build) void {
         run_mod_test.has_side_effects = true;
         const step = b.step("test-" ++ name, "Run " ++ name ++ " tests");
         step.dependOn(&run_mod_test.step);
+        if (comptime std.mem.eql(u8, name, "identity")) test_step.dependOn(&run_mod_test.step);
     }
 
     // Benchmarks are always built in ReleaseFast so the numbers reflect the
@@ -72,6 +82,12 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .link_libc = platformLibC(target),
     });
+    bench_fsz.addImport("fsz_identity", b.createModule(.{
+        .root_source_file = b.path("src/identity.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = platformLibC(target),
+    }));
     const bench_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,
@@ -132,6 +148,19 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = platformLibC(cross_target),
         });
+        const cross_identity = b.createModule(.{
+            .root_source_file = b.path("src/identity.zig"),
+            .target = cross_target,
+            .optimize = optimize,
+            .link_libc = platformLibC(cross_target),
+        });
+        cross_fsz.addImport("fsz_identity", cross_identity);
+        const cross_identity_tests = b.addTest(.{
+            .name = "fsz-cross-identity-" ++ triple,
+            .root_module = cross_identity,
+            .emit_object = true,
+        });
+        check_cross.dependOn(&cross_identity_tests.step);
         const cross_lib = b.addLibrary(.{
             .name = "fsz-cross-" ++ triple,
             .root_module = cross_fsz,
